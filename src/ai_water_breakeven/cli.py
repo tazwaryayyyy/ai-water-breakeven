@@ -1,4 +1,4 @@
-"""Command-line interface with subcommands: validate, run, figures, reproduce."""
+"""Command-line interface with validate, run, figures, knockouts, threshold, and reproduce."""
 
 import argparse
 import hashlib
@@ -30,15 +30,18 @@ from ai_water_breakeven.params import (
     missing_rows_for_combination,
     resolve_region_basis,
     select_scenario_parameters,
+    unsupported_reason_for_combination,
+    validate_catalog,
     validate_parameters,
 )
-from ai_water_breakeven.sample import create_scenario_rng, sample_parameter_matrix
 from ai_water_breakeven.simulate import (
     KNOCKOUT_SCENARIOS,
     _apply_knockout,
     _copy_draws,
+    _draw_scenario_inputs,
     _evaluate_samples,
     _knockout_row,
+    _resolve_sampling_method,
     compute_conditional_table,
     compute_conditions_table,
     compute_cost_trajectory,
@@ -105,17 +108,19 @@ def _metadata(
     res: Any | None = None,
     *,
     region: str = "global",
-    basis: str = "withdrawal",
+    basis: str = "consumption",
     n_samples: int | None = None,
     t_horizon: int | None = None,
     start_year: int | None = None,
     cost_scope: str | None = None,
     has_placeholder: bool | None = None,
-    is_mixed_basis: bool | None = None,
+    sampling_method: str | None = None,
+    n_replicates: int | None = None,
+    ci_method: str | None = None,
     cli_args: list[str] | None = None,
     threshold_settings: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
-    n = n_samples if n_samples is not None else (res.n_samples if res else cfg.get("N", 100000))
+    n = n_samples if n_samples is not None else (res.n_samples if res else cfg.get("N", 25000))
     t = t_horizon if t_horizon is not None else (res.t_horizon if res else cfg.get("T", 50))
     yr = (
         start_year
@@ -132,7 +137,29 @@ def _metadata(
         )
     )
     ph = has_placeholder if has_placeholder is not None else (res.has_placeholder if res else False)
-    mix = is_mixed_basis if is_mixed_basis is not None else (res.is_mixed_basis if res else False)
+    s_method = (
+        sampling_method
+        if sampling_method is not None
+        else (res.sampling_method if res else cfg.get("sampling_method", "replicate_lhs"))
+    )
+    c_method = (
+        ci_method
+        if ci_method is not None
+        else (
+            res.ci_method
+            if res
+            else ("replicate_lhs_t" if s_method == "replicate_lhs" else "iid_mc_wilson")
+        )
+    )
+    n_rep = (
+        n_replicates
+        if n_replicates is not None
+        else (
+            res.n_replicates
+            if res
+            else (cfg.get("n_replicates", 25) if s_method == "replicate_lhs" else None)
+        )
+    )
 
     meta = {
         "git_commit": _git_commit(),
@@ -150,6 +177,9 @@ def _metadata(
         },
         "seed": cfg.get("seed", 42),
         "sample_count": n,
+        "sampling_method": s_method,
+        "n_replicates": n_rep,
+        "ci_method": c_method,
         "time_horizon": t,
         "baseline_year": yr,
         "region": region,
@@ -158,7 +188,6 @@ def _metadata(
         "sha256_parameters_csv": _file_sha256(p_path),
         "sha256_config_toml": _file_sha256(c_path),
         "placeholder_inputs_used": ph,
-        "mixed_basis_used": mix,
         "publication_notice": PLACEHOLDER_NOTICE if ph else None,
         "cli_arguments": cli_args or sys.argv,
     }
@@ -178,23 +207,39 @@ def _scenario_dimensions(cfg: Dict[str, Any], args: argparse.Namespace) -> tuple
     """Read independent scenario dimensions, including a deprecated combined config value."""
     return resolve_region_basis(
         getattr(args, "region", None) or cfg.get("region", "global"),
-        getattr(args, "basis", None) or cfg.get("basis", "withdrawal"),
+        getattr(args, "basis", None) or cfg.get("basis", "consumption"),
         cfg.get("cost_basis"),
     )
+
+
+def _sampling_settings(cfg: Dict[str, Any], args: argparse.Namespace) -> tuple[str, int]:
+    sampling_method = getattr(args, "sampling_method", None) or cfg.get(
+        "sampling_method", "replicate_lhs"
+    )
+    n_rep_arg = getattr(args, "n_replicates", None)
+    n_replicates = int(n_rep_arg if n_rep_arg is not None else cfg.get("n_replicates", 25))
+    return sampling_method, n_replicates
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
     cfg, params = load_config(Path(args.config)), load_parameters(args.parameters)
     try:
+        catalog_summary = validate_catalog(params)
         region, basis = _scenario_dimensions(cfg, args)
         validate_parameters(
             params,
             region=region,
             basis=basis,
             strict=args.strict or cfg.get("strict", False),
-            allow_mixed_basis=args.allow_mixed_basis or cfg.get("allow_mixed_basis", False),
         )
-        print("Validation passed.")
+        print(
+            f"Catalog audit passed ({catalog_summary['total_rows']} rows: "
+            f"{len(catalog_summary['sourced_rows'])} sourced, "
+            f"{len(catalog_summary['assumption_rows'])} assumption, "
+            f"{len(catalog_summary['placeholder_rows'])} PLACEHOLDER, "
+            f"{len(catalog_summary['missing_rows'])} MISSING). "
+            f"Scenario validation passed for region={region}, basis={basis}."
+        )
         return 0
     except ValueError as e:
         print(f"Validation failed:\n{e}", file=sys.stderr)
@@ -208,33 +253,30 @@ def cmd_run(args: argparse.Namespace) -> int:
         Path(args.out_dir),
     )
     out.mkdir(parents=True, exist_ok=True)
-    t_h, n_s = args.horizon or cfg.get("T", 50), args.samples or cfg.get("N", 100000)
+    t_h, n_s = args.horizon or cfg.get("T", 50), args.samples or cfg.get("N", 25000)
     region, basis = _scenario_dimensions(cfg, args)
+    sampling_method, n_replicates = _sampling_settings(cfg, args)
     k_sw = cfg.get("k", 0.0)
     start_year = cfg.get("start_year", 2027)
-    strict, allow_m = (
-        args.strict or cfg.get("strict", False),
-        args.allow_mixed_basis or cfg.get("allow_mixed_basis", False),
-    )
+    strict = args.strict or cfg.get("strict", False)
 
     try:
-        validate_parameters(
-            params, region=region, basis=basis, strict=strict, allow_mixed_basis=allow_m
+        validate_parameters(params, region=region, basis=basis, strict=strict)
+        res = run_simulation(
+            params,
+            t_h,
+            n_s,
+            k_sw,
+            seed=cfg.get("seed", 42),
+            region=region,
+            basis=basis,
+            start_year=start_year,
+            sampling_method=sampling_method,
+            n_replicates=n_replicates,
         )
     except ValueError as e:
         print(f"Validation failed:\n{e}", file=sys.stderr)
         return 1
-    res = run_simulation(
-        params,
-        t_h,
-        n_s,
-        k_sw,
-        seed=cfg.get("seed", 42),
-        allow_mixed_basis=allow_m,
-        region=region,
-        basis=basis,
-        start_year=start_year,
-    )
 
     summary = compute_summary_metrics(res)
     if res.has_placeholder:
@@ -312,11 +354,12 @@ def cmd_figures(args: argparse.Namespace) -> int:
     out.mkdir(parents=True, exist_ok=True)
     t_h, n_s = (
         getattr(args, "horizon", None) or cfg.get("T", 50),
-        args.samples or cfg.get("N", 100000),
+        args.samples or cfg.get("N", 25000),
     )
-    region, basis, seed = (*_scenario_dimensions(cfg, args), cfg.get("seed", 42))
+    region, basis = _scenario_dimensions(cfg, args)
+    seed = cfg.get("seed", 42)
+    sampling_method, n_replicates = _sampling_settings(cfg, args)
     start_year = cfg.get("start_year", 2027)
-    allow_m = args.allow_mixed_basis or cfg.get("allow_mixed_basis", False)
 
     try:
         validate_parameters(
@@ -324,40 +367,40 @@ def cmd_figures(args: argparse.Namespace) -> int:
             region=region,
             basis=basis,
             strict=args.strict or cfg.get("strict", False),
-            allow_mixed_basis=allow_m,
+        )
+        r0 = run_simulation(
+            params,
+            t_h,
+            n_s,
+            0.0,
+            seed=seed,
+            scenario_idx=0,
+            region=region,
+            basis=basis,
+            start_year=start_year,
+            sampling_method=sampling_method,
+            n_replicates=n_replicates,
+        )
+        r1 = (
+            None
+            if region == "global"
+            else run_simulation(
+                params,
+                t_h,
+                n_s,
+                1.0,
+                seed=seed,
+                scenario_idx=1,
+                region=region,
+                basis=basis,
+                start_year=start_year,
+                sampling_method=sampling_method,
+                n_replicates=n_replicates,
+            )
         )
     except ValueError as e:
         print(f"Validation failed:\n{e}", file=sys.stderr)
         return 1
-
-    r0 = run_simulation(
-        params,
-        t_h,
-        n_s,
-        0.0,
-        seed=seed,
-        scenario_idx=0,
-        allow_mixed_basis=allow_m,
-        region=region,
-        basis=basis,
-        start_year=start_year,
-    )
-    r1 = (
-        None
-        if region == "global"
-        else run_simulation(
-            params,
-            t_h,
-            n_s,
-            1.0,
-            seed=seed,
-            scenario_idx=1,
-            allow_mixed_basis=allow_m,
-            region=region,
-            basis=basis,
-            start_year=start_year,
-        )
-    )
 
     plot_breakeven_distribution(r0, out / "fig1_breakeven_dist")
     plot_probability_vs_horizon(r0, out / "fig2_p_breakeven_horizon")
@@ -366,7 +409,6 @@ def cmd_figures(args: argparse.Namespace) -> int:
         compute_tornado(params, t_h, 0.0, region=region, basis=basis),
         out / "fig4_tornado",
         r0.has_placeholder,
-        r0.is_mixed_basis,
         cost_scope=r0.cost_scope,
         basis_notice=r0.basis_notice,
     )
@@ -396,7 +438,7 @@ def cmd_figures(args: argparse.Namespace) -> int:
 
 
 def cmd_knockouts(args: argparse.Namespace) -> int:
-    """Write scenario knockouts based on one shared sampled matrix."""
+    """Write scenario knockouts based on shared paired replicate draws."""
     cfg, params, out = (
         load_config(Path(args.config)),
         load_parameters(args.parameters),
@@ -404,7 +446,8 @@ def cmd_knockouts(args: argparse.Namespace) -> int:
     )
     out.mkdir(parents=True, exist_ok=True)
     region, basis = _scenario_dimensions(cfg, args)
-    t_h, n_s = args.horizon or cfg.get("T", 50), args.samples or cfg.get("N", 100000)
+    t_h, n_s = args.horizon or cfg.get("T", 50), args.samples or cfg.get("N", 25000)
+    sampling_method, n_replicates = _sampling_settings(cfg, args)
     start_year = cfg.get("start_year", 2027)
     try:
         validate_parameters(
@@ -412,38 +455,65 @@ def cmd_knockouts(args: argparse.Namespace) -> int:
             region=region,
             basis=basis,
             strict=args.strict or cfg.get("strict", False),
-            allow_mixed_basis=args.allow_mixed_basis or cfg.get("allow_mixed_basis", False),
+        )
+        method, ci_method = _resolve_sampling_method(sampling_method)
+        active, _ = select_scenario_parameters(params, region, basis)
+        base_samples, base_deployments, _, rep_ids = _draw_scenario_inputs(
+            list(active.values()),
+            n_s,
+            cfg.get("seed", 42),
+            0,
+            method,
+            n_replicates,
+            return_latents=False,
         )
     except ValueError as e:
         print(f"Validation failed:\n{e}", file=sys.stderr)
         return 1
-    active, missing = select_scenario_parameters(params, region, basis)
-    if missing:
-        raise ValueError(f"Missing rows for region={region}, basis={basis}: {', '.join(missing)}")
-    base_samples, base_deployments = sample_parameter_matrix(
-        list(active.values()), n_s, create_scenario_rng(cfg.get("seed", 42), 0)
-    )
+
     k_sw = cfg.get("k", 0.0)
     rows = []
+    baseline_res = None
     baseline_summary: Dict[str, Any] = {}
     baseline_meta: Dict[str, Any] = {}
+    eff_reps = n_replicates if method == "replicate_lhs" else None
+
     for name in KNOCKOUT_SCENARIOS:
         samples, deployments = _copy_draws(base_samples, base_deployments)
         _apply_knockout(name, samples, deployments, active)
         result = _evaluate_samples(
-            active, samples, deployments, t_h, k_sw, region, basis, start_year=start_year
+            active,
+            samples,
+            deployments,
+            t_h,
+            k_sw,
+            region,
+            basis,
+            start_year=start_year,
+            sampling_method=method,
+            ci_method=ci_method,
+            n_replicates=eff_reps,
+            replicate_ids=rep_ids,
         )
         summary = compute_summary_metrics(result)
         if name == "baseline":
+            baseline_res = result
             baseline_summary = summary
             baseline_meta = {
                 "has_placeholder": result.has_placeholder,
                 "cost_scope": result.cost_scope,
                 "basis_notice": result.basis_notice,
             }
+        assert baseline_res is not None
         rows.append(
             _knockout_row(
-                name, summary, baseline_summary, result.t_horizon, baseline_meta["basis_notice"]
+                name,
+                result,
+                summary,
+                baseline_res,
+                baseline_summary,
+                result.t_horizon,
+                baseline_meta["basis_notice"],
             )
         )
     table = pd.DataFrame(rows)
@@ -468,6 +538,9 @@ def cmd_knockouts(args: argparse.Namespace) -> int:
                 start_year=start_year,
                 cost_scope=baseline_meta["cost_scope"],
                 has_placeholder=baseline_meta["has_placeholder"],
+                sampling_method=method,
+                n_replicates=eff_reps,
+                ci_method=ci_method,
             ),
             f,
             indent=2,
@@ -485,13 +558,13 @@ def cmd_threshold(args: argparse.Namespace) -> int:
     )
     out.mkdir(parents=True, exist_ok=True)
     region, basis = _scenario_dimensions(cfg, args)
+    sampling_method, n_replicates = _sampling_settings(cfg, args)
     try:
         validate_parameters(
             params,
             region=region,
             basis=basis,
             strict=args.strict or cfg.get("strict", False),
-            allow_mixed_basis=args.allow_mixed_basis or cfg.get("allow_mixed_basis", False),
         )
     except ValueError as e:
         print(f"Validation failed:\n{e}", file=sys.stderr)
@@ -499,7 +572,7 @@ def cmd_threshold(args: argparse.Namespace) -> int:
 
     model_horizon = cfg.get("T", 50)
     x_name = getattr(args, "x", None) or "g_global"
-    y_name = getattr(args, "y", None) or "phi_solar_food"
+    y_name = getattr(args, "y", None) or "illustrative_blue_water_displacement_share"
     h_arg = getattr(args, "horizon", None)
     horizon = cfg.get("conditions_horizon", 30) if h_arg is None else h_arg
     eh_arg = getattr(args, "eval_horizon", None)
@@ -562,6 +635,8 @@ def cmd_threshold(args: argparse.Namespace) -> int:
             log_spacing=log_spacing,
             conditional=conditional,
             eval_horizon=eval_horizon,
+            sampling_method=sampling_method,
+            n_replicates=n_replicates,
         )
     except ValueError as e:
         print(f"Threshold computation error:\n{e}", file=sys.stderr)
@@ -571,10 +646,12 @@ def cmd_threshold(args: argparse.Namespace) -> int:
     by_name = {param.name: param for param in active.values()}
     has_placeholder = any(param.is_placeholder_or_missing for param in active.values())
     cost_scope = "scope 1+2 combined" if region == "global" else None
+    method, ci_method = _resolve_sampling_method(sampling_method)
+    eff_reps = n_replicates if method == "replicate_lhs" else None
 
     gross_d_max = active["D_desal"].high * active["theta_desal"].high
     gross_sf_max = (
-        active["phi_solar_food"].high
+        active["illustrative_blue_water_displacement_share"].high
         * active["A_solar_food"].high
         * max(0.0, 1.0 - active["r_solar_food"].low)
     )
@@ -613,6 +690,9 @@ def cmd_threshold(args: argparse.Namespace) -> int:
         "y_range": y_range,
         "log_spacing": log_spacing,
         "conditional": conditional,
+        "sampling_method": method,
+        "n_replicates": eff_reps,
+        "ci_method": ci_method,
     }
     with open(out / "run_metadata.json", "w", encoding="utf-8") as f:
         json.dump(
@@ -627,6 +707,9 @@ def cmd_threshold(args: argparse.Namespace) -> int:
                 start_year=start_year,
                 cost_scope=cost_scope,
                 has_placeholder=has_placeholder,
+                sampling_method=method,
+                n_replicates=eff_reps,
+                ci_method=ci_method,
                 threshold_settings=threshold_meta,
             ),
             f,
@@ -637,7 +720,7 @@ def cmd_threshold(args: argparse.Namespace) -> int:
 
 
 def cmd_reproduce(args: argparse.Namespace) -> int:
-    """Regenerate every output for each complete cost region/basis combination."""
+    """Regenerate every output for each supported region/basis combination."""
     cfg, params, root = (
         load_config(Path(args.config)),
         load_parameters(args.parameters),
@@ -645,13 +728,17 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
     )
     root.mkdir(parents=True, exist_ok=True)
     preferred = _scenario_dimensions(cfg, args)
+    sampling_method, n_replicates = _sampling_settings(cfg, args)
     combinations = available_combinations(params)
     ordered = [preferred] + [item for item in combinations if item != preferred]
     status_rows, ran, skipped = [], [], []
 
-    # Threshold settings exposed through reproduce
     th_x = getattr(args, "threshold_x", None) or getattr(args, "x", None) or "g_global"
-    th_y = getattr(args, "threshold_y", None) or getattr(args, "y", None) or "phi_solar_food"
+    th_y = (
+        getattr(args, "threshold_y", None)
+        or getattr(args, "y", None)
+        or "illustrative_blue_water_displacement_share"
+    )
     th_grid = getattr(args, "threshold_grid", None) or getattr(args, "grid", None) or 15
     th_n = getattr(args, "threshold_n_per_cell", None) or getattr(args, "n_per_cell", None) or 5000
     th_xr = getattr(args, "threshold_x_range", None) or getattr(args, "x_range", None)
@@ -661,12 +748,14 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
 
     for region, basis in ordered:
         missing = missing_rows_for_combination(params, region, basis)
-        if missing:
+        reason = unsupported_reason_for_combination(params, region, basis)
+        if reason is not None:
             record = {
                 "region": region,
                 "basis": basis,
                 "status": "skipped",
                 "missing_rows": ", ".join(missing),
+                "reason": reason,
             }
             status_rows.append(record)
             skipped.append(record)
@@ -680,21 +769,18 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
                 region=region,
                 basis=basis,
                 strict=local.strict or cfg.get("strict", False),
-                allow_mixed_basis=local.allow_mixed_basis or cfg.get("allow_mixed_basis", False),
             )
         except ValueError as error:
             print(f"Validation failed:\n{error}", file=sys.stderr)
             return 1
         t_h = local.horizon or cfg.get("T", 50)
 
-        # Threshold reporting horizon defaults to conditions_horizon capped by t_h
         th_rep_h = getattr(args, "threshold_horizon", None)
         if th_rep_h is None:
             th_rep_h = min(cfg.get("conditions_horizon", 30), t_h)
         else:
             th_rep_h = min(th_rep_h, t_h)
 
-        # Threshold evaluation horizon defaults to configured model horizon t_h
         th_eval_h = (
             getattr(args, "threshold_eval_horizon", None)
             or getattr(args, "eval_horizon", None)
@@ -718,11 +804,18 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
                 return 1
         if cmd_threshold(threshold_args) != 0:
             return 1
-        record = {"region": region, "basis": basis, "status": "ran", "missing_rows": ""}
+        record = {
+            "region": region,
+            "basis": basis,
+            "status": "ran",
+            "missing_rows": "",
+            "reason": "",
+        }
         status_rows.append(record)
         ran.append({"region": region, "basis": basis, "out_dir": local.out_dir})
     has_placeholder = any(p.is_placeholder_or_missing for p in params.values())
     _write_table(pd.DataFrame(status_rows), root / "reproduce_status.csv", has_placeholder)
+    method, ci_method = _resolve_sampling_method(sampling_method)
     reproduce_manifest = {
         "ran": ran,
         "skipped": skipped,
@@ -733,15 +826,18 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
             Path(args.config),
             region=preferred[0],
             basis=preferred[1],
-            n_samples=args.samples or cfg.get("N", 100000),
+            n_samples=args.samples or cfg.get("N", 25000),
             t_horizon=args.horizon or cfg.get("T", 50),
             start_year=cfg.get("start_year", 2027),
             has_placeholder=has_placeholder,
+            sampling_method=method,
+            n_replicates=n_replicates if method == "replicate_lhs" else None,
+            ci_method=ci_method,
         ),
     }
     with open(root / "reproduce_manifest.json", "w", encoding="utf-8") as f:
         json.dump(reproduce_manifest, f, indent=2)
-    print(f"Reproduction complete. Skipped combinations: {len(skipped)}")
+    print(f"Reproduction complete. Ran: {len(ran)}, skipped: {len(skipped)}")
     return 0
 
 
@@ -755,9 +851,15 @@ def main() -> None:
         sp.add_argument("--parameters", default="data/parameters.csv")
         sp.add_argument("--config", default="configs/base.toml")
         sp.add_argument("--strict", action="store_true")
-        sp.add_argument("--allow-mixed-basis", action="store_true")
         sp.add_argument("--region", choices=["global", "us"], default=None)
         sp.add_argument("--basis", choices=["withdrawal", "consumption"], default=None)
+        if name != "validate":
+            sp.add_argument(
+                "--sampling-method",
+                choices=["replicate_lhs", "iid_mc"],
+                default=None,
+            )
+            sp.add_argument("--n-replicates", type=int, default=None)
         if name in ("run", "figures", "knockouts", "reproduce"):
             sp.add_argument("--out-dir", default="results")
             sp.add_argument("--samples", type=int, default=None)
@@ -765,7 +867,7 @@ def main() -> None:
         elif name == "threshold":
             sp.add_argument("--out-dir", default="results")
             sp.add_argument("--x", default="g_global")
-            sp.add_argument("--y", default="phi_solar_food")
+            sp.add_argument("--y", default="illustrative_blue_water_displacement_share")
             sp.add_argument("--horizon", type=int, default=30)
             sp.add_argument("--eval-horizon", dest="eval_horizon", type=int, default=None)
             sp.add_argument("--grid", type=int, default=15)

@@ -1,11 +1,12 @@
 # Default scenario configuration for AI Water Break-Even Model
 T = 50
 start_year = 2027
-N = 100000
+N = 25000
+n_replicates = 25
+sampling_method = "replicate_lhs"
 seed = 42
 k = 0
 region = "global"
-basis = "withdrawal"
+basis = "consumption"
 conditions_horizon = 30
-allow_mixed_basis = false
 strict = false

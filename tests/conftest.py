@@ -5,8 +5,8 @@ import pytest
 from ai_water_breakeven.params import Parameter
 
 _SYNTHETIC_SPECS = {
-    "W_direct_global": ("m^3/yr", "withdrawal", "fixed", 5.0e9, 5.0e9, 5.0e9),
-    "W_indirect_global": ("m^3/yr", "withdrawal", "fixed", 0.0, 0.0, 0.0),
+    "W_direct_global": ("m^3/yr", "consumption", "fixed", 5.0e9, 5.0e9, 5.0e9),
+    "W_indirect_global": ("m^3/yr", "consumption", "fixed", 0.0, 0.0, 0.0),
     "g_global": ("dimensionless", "n/a", "triangular", 0.10, 0.20, 0.30),
     "G_global": ("yr", "n/a", "fixed", 5.0, 5.0, 5.0),
     "g2_global": ("dimensionless", "n/a", "fixed", 0.0, 0.0, 0.0),
@@ -22,9 +22,16 @@ _SYNTHETIC_SPECS = {
     "rho_solar_food": ("dimensionless", "n/a", "fixed", 0.10, 0.10, 0.10),
     "L_solar_food": ("yr", "n/a", "fixed", 5.0, 5.0, 5.0),
     "R_solar_food": ("yr", "n/a", "fixed", 10.0, 10.0, 10.0),
-    "phi_solar_food": ("dimensionless", "n/a", "triangular", 0.01, 0.03, 0.06),
-    "A_solar_food": ("m^3/yr", "withdrawal", "fixed", 2.8e12, 2.8e12, 2.8e12),
-    "r_solar_food": ("dimensionless", "withdrawal", "fixed", 0.20, 0.20, 0.20),
+    "illustrative_blue_water_displacement_share": (
+        "dimensionless",
+        "n/a",
+        "triangular",
+        0.01,
+        0.03,
+        0.06,
+    ),
+    "A_solar_food": ("m^3/yr", "consumption", "fixed", 1.08e12, 1.08e12, 1.08e12),
+    "r_solar_food": ("dimensionless", "consumption", "fixed", 0.01, 0.01, 0.01),
 }
 
 

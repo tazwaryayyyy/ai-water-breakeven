@@ -7,7 +7,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from ai_water_breakeven.simulate import SimulationResults, wilson_interval
+from ai_water_breakeven.simulate import (
+    SimulationResults,
+    _indicator_for_event,
+    _interval_from_results,
+)
 
 matplotlib.use("Agg")
 CB_BLUE, CB_ORANGE, CB_GREEN, CB_VERMILION, CB_GREY, CB_SKY = (
@@ -24,7 +28,6 @@ def _save(
     fig: plt.Figure,
     out: Path,
     has_ph: bool,
-    is_mix: bool,
     cost_scope: str | None = None,
     basis_notice: str | None = None,
 ) -> None:
@@ -50,16 +53,6 @@ def _save(
             color="darkred",
             ha="center",
             weight="bold",
-        )
-        y_footer += 0.025
-    if is_mix:
-        fig.text(
-            0.5,
-            y_footer,
-            "Warning: Mixed physical basis (cost consumption vs benefit withdrawal)",
-            fontsize=8,
-            color="darkorange",
-            ha="center",
         )
         y_footer += 0.025
     if basis_notice:
@@ -127,10 +120,13 @@ def plot_breakeven_distribution(
         fig,
         out,
         res.has_placeholder,
-        res.is_mixed_basis,
         cost_scope=res.cost_scope,
         basis_notice=res.basis_notice,
     )
+
+
+def _ci_label(ci_method: str) -> str:
+    return "95% Wilson CI" if ci_method == "iid_mc_wilson" else "95% replicate-LHS t CI"
 
 
 def plot_probability_vs_horizon(res: SimulationResults, out: Path) -> None:
@@ -145,21 +141,24 @@ def plot_probability_vs_horizon(res: SimulationResults, out: Path) -> None:
     )
     ax.grid(True, linestyle=":", alpha=0.6)
     labels = []
+    ci_tag = _ci_label(res.ci_method)
     for h in [10, 20, 30, 50]:
         if h <= res.t_horizon:
-            count = int(np.sum(res.be_years <= h))
-            low, high = wilson_interval(count, res.n_samples)
+            ind = _indicator_for_event(res.be_years, h)
+            count = int(np.sum(ind))
+            prob, _, low, high = _interval_from_results(res, ind)
             if count == 0 or count == res.n_samples:
-                labels.append(f"{h} yr: {count} of {res.n_samples} runs [{low:.3f}, {high:.3f}]")
+                labels.append(
+                    f"{h} yr: {count} of {res.n_samples} runs [{low:.3f}, {high:.3f}] ({ci_tag})"
+                )
             else:
-                labels.append(f"{h} yr: {count / res.n_samples:.3f} [{low:.3f}, {high:.3f}]")
+                labels.append(f"{h} yr: {prob:.3f} [{low:.3f}, {high:.3f}] ({ci_tag})")
     if labels:
         ax.text(0.02, 0.98, "\n".join(labels), transform=ax.transAxes, va="top", fontsize=8)
     _save(
         fig,
         out,
         res.has_placeholder,
-        res.is_mixed_basis,
         cost_scope=res.cost_scope,
         basis_notice=res.basis_notice,
     )
@@ -197,7 +196,6 @@ def plot_net_balance_fan_chart(res: SimulationResults, out: Path) -> None:
         fig,
         out,
         res.has_placeholder,
-        res.is_mixed_basis,
         cost_scope=res.cost_scope,
         basis_notice=res.basis_notice,
     )
@@ -207,7 +205,6 @@ def plot_tornado_chart(
     df: pd.DataFrame,
     out: Path,
     has_ph: bool = True,
-    is_mix: bool = False,
     cost_scope: str | None = None,
     basis_notice: str | None = None,
 ) -> None:
@@ -225,14 +222,14 @@ def plot_tornado_chart(
     )
     ax.legend(frameon=False)
     ax.grid(True, linestyle=":", alpha=0.5)
-    _save(fig, out, has_ph, is_mix, cost_scope=cost_scope, basis_notice=basis_notice)
+    _save(fig, out, has_ph, cost_scope=cost_scope, basis_notice=basis_notice)
 
 
 def plot_scope_comparison(r0: SimulationResults, r1: SimulationResults | None, out: Path) -> None:
     fig, ax = plt.subplots(figsize=(7, 4.2))
     t = np.arange(1, r0.t_horizon + 1)
     notice = r0.basis_notice or (r1.basis_notice if r1 is not None else None)
-    if r0.cost_scope == "scope 1+2 combined":
+    if r0.cost_scope == "scope 1+2 combined" or r1 is None:
         ax.plot(
             t,
             [float(np.mean(r0.be_years <= s)) for s in t],
@@ -253,7 +250,6 @@ def plot_scope_comparison(r0: SimulationResults, r1: SimulationResults | None, o
             fig,
             out,
             r0.has_placeholder,
-            r0.is_mixed_basis,
             cost_scope=r0.cost_scope,
             basis_notice=notice,
         )
@@ -286,7 +282,6 @@ def plot_scope_comparison(r0: SimulationResults, r1: SimulationResults | None, o
         fig,
         out,
         r0.has_placeholder or r1.has_placeholder,
-        r0.is_mixed_basis or r1.is_mixed_basis,
         cost_scope=r0.cost_scope,
         basis_notice=notice,
     )
@@ -299,7 +294,15 @@ def plot_knockout_probabilities(
     cost_scope: str | None = None,
     basis_notice: str | None = None,
 ) -> None:
-    """Draw common-random-number knockout probabilities with Wilson intervals."""
+    """Draw common-random-number knockout probabilities with replicate-t or Wilson CIs."""
+    ci_method = (
+        str(df["ci_method"].iloc[0])
+        if "ci_method" in df.columns and len(df) > 0
+        else "replicate_lhs_t"
+    )
+    ci_desc = (
+        "95% Wilson interval" if ci_method == "iid_mc_wilson" else "95% replicate-LHS t interval"
+    )
     yr_cols = [c for c in df.columns if c.startswith("p_breakeven_yr")]
     if yr_cols:
         suffix = (
@@ -312,13 +315,15 @@ def plot_knockout_probabilities(
             f"ci_low_{suffix}",
             f"ci_high_{suffix}",
         )
-        xlabel = f"P(sustained break-even by {suffix.removeprefix('yr')} yr), 95% Wilson interval"
+        xlabel = f"P(sustained break-even by {suffix.removeprefix('yr')} yr), {ci_desc}"
     else:
         p_col, low_col, high_col = "p_never", "ci_low_never", "ci_high_never"
-        xlabel = "P(never sustained break-even within T), 95% Wilson interval"
+        xlabel = f"P(never sustained break-even within T), {ci_desc}"
     sub = df.iloc[::-1]
-    values = sub[p_col].to_numpy()
-    errors = np.vstack((values - sub[low_col].to_numpy(), sub[high_col].to_numpy() - values))
+    values = sub[p_col].to_numpy(dtype=float)
+    lows = sub[low_col].to_numpy(dtype=float)
+    highs = sub[high_col].to_numpy(dtype=float)
+    errors = np.vstack((np.maximum(0.0, values - lows), np.maximum(0.0, highs - values)))
     fig, ax = plt.subplots(figsize=(8, 4.8))
     ax.barh(np.arange(len(sub)), values, xerr=errors, color=CB_BLUE, capsize=3)
     ax.set_yticks(np.arange(len(sub)))
@@ -329,7 +334,7 @@ def plot_knockout_probabilities(
         title="Common-Random-Number Knockout Scenarios",
     )
     ax.grid(axis="x", linestyle=":", alpha=0.6)
-    _save(fig, out, has_ph, False, cost_scope=cost_scope, basis_notice=basis_notice)
+    _save(fig, out, has_ph, cost_scope=cost_scope, basis_notice=basis_notice)
 
 
 def plot_threshold_map(
@@ -359,18 +364,20 @@ def plot_threshold_map(
         ax.set_yscale("log")
     fig.colorbar(image, ax=ax, label="P(sustained break-even by horizon)")
     ax.set(xlabel=x_label, ylabel=y_label, title="Break-Even Threshold Map")
-    _save(fig, out, has_ph, False, cost_scope=cost_scope, basis_notice=basis_notice)
+    _save(fig, out, has_ph, cost_scope=cost_scope, basis_notice=basis_notice)
 
 
 def _annotate_horizon_probability(ax: plt.Axes, res: SimulationResults) -> None:
-    """Label the 30-year probability with its Wilson interval, or the last available horizon."""
+    """Label the 30-year probability with its uncertainty interval, or the last horizon."""
     horizon = min(30, res.t_horizon)
-    count = int(np.sum(res.be_years <= horizon))
-    low, high = wilson_interval(count, res.n_samples)
+    ind = _indicator_for_event(res.be_years, horizon)
+    count = int(np.sum(ind))
+    prob, _, low, high = _interval_from_results(res, ind)
+    ci_tag = _ci_label(res.ci_method)
     if count == 0 or count == res.n_samples:
-        text = f"{horizon} yr: {count} of {res.n_samples} runs [{low:.3f}, {high:.3f}]"
+        text = f"{horizon} yr: {count} of {res.n_samples} runs [{low:.3f}, {high:.3f}] ({ci_tag})"
     else:
-        text = f"{horizon} yr: {count / res.n_samples:.3f} [{low:.3f}, {high:.3f}]"
+        text = f"{horizon} yr: {prob:.3f} [{low:.3f}, {high:.3f}] ({ci_tag})"
     ax.text(
         0.02,
         0.98,

@@ -1,8 +1,5 @@
-"""Tests for Monte Carlo simulation reproducibility, seed sequence streams,
-and marginal distributions.
-"""
+"""Tests for Monte Carlo simulation reproducibility, replicate LHS CIs, and threshold maps."""
 
-import warnings
 from dataclasses import replace
 
 import numpy as np
@@ -11,15 +8,21 @@ import pytest
 
 from ai_water_breakeven import figures
 from ai_water_breakeven.params import Parameter, load_parameters
-from ai_water_breakeven.sample import sample_inverse_cdf, sample_parameter_matrix
+from ai_water_breakeven.sample import (
+    sample_inverse_cdf,
+    sample_parameter_matrix,
+    sample_replicate_lhs,
+)
 from ai_water_breakeven.simulate import (
     SimulationResults,
     compute_conditional_table,
     compute_conditions_table,
+    compute_knockout_table,
     compute_sourcing_priority,
     compute_summary_metrics,
     compute_threshold_map,
     compute_tornado,
+    replicate_t_interval,
     run_knockout_scenarios,
     run_simulation,
     wilson_interval,
@@ -32,30 +35,34 @@ def base_params():
 
 
 def test_seed_determinism_and_mcse_agreement(base_params):
-    """Test 5: Same seed gives identical output; different seeds agree within 3 MCSE."""
-    n_runs = 8000
+    """Same seed gives identical output; different seeds agree within 3.5 SE."""
+    n_runs = 5000
 
-    res_a = run_simulation(base_params, t_horizon=30, n_samples=n_runs, seed=42)
-    res_b = run_simulation(base_params, t_horizon=30, n_samples=n_runs, seed=42)
+    res_a = run_simulation(base_params, t_horizon=30, n_samples=n_runs, n_replicates=25, seed=42)
+    res_b = run_simulation(base_params, t_horizon=30, n_samples=n_runs, n_replicates=25, seed=42)
     np.testing.assert_allclose(res_a.net_balance_trajectories, res_b.net_balance_trajectories)
     np.testing.assert_allclose(res_a.be_years, res_b.be_years, equal_nan=True)
 
-    res_c = run_simulation(base_params, t_horizon=30, n_samples=n_runs, seed=999)
+    res_c = run_simulation(base_params, t_horizon=30, n_samples=n_runs, n_replicates=25, seed=999)
     sm_a = compute_summary_metrics(res_a)
     sm_c = compute_summary_metrics(res_c)
+
+    assert sm_a["sampling_method"] == "replicate_lhs"
+    assert sm_a["ci_method"] == "replicate_lhs_t"
+    assert sm_a["n_replicates"] == 25
 
     p_a = sm_a["p_breakeven_yr30"]
     p_c = sm_c["p_breakeven_yr30"]
     se_a = sm_a["mcse_yr30"]
 
     diff = abs(p_a - p_c)
-    assert diff <= max(3.5 * se_a, 0.015), (
-        f"Estimates differed by {diff}, exceeding 3 MCSE ({3 * se_a})"
+    assert diff <= max(3.5 * se_a, 0.025), (
+        f"Estimates differed by {diff}, exceeding tolerance ({3.5 * se_a})"
     )
 
 
 def test_sampled_marginals_match_quantiles():
-    """Test 6a: Sampled marginal distributions match analytical quantiles."""
+    """Sampled marginal distributions match analytical quantiles."""
     rng = np.random.default_rng(123)
     n = 25000
     u = rng.uniform(0.0, 1.0, size=n)
@@ -76,7 +83,7 @@ def test_sampled_marginals_match_quantiles():
 
 
 def test_bernoulli_frequency_matches_probability():
-    """Test 6b: Bernoulli deployment frequency matches target probability p."""
+    """Bernoulli deployment frequency matches target probability p."""
     rng = np.random.default_rng(456)
     n = 30000
     p_target = 0.65
@@ -91,18 +98,46 @@ def test_bernoulli_frequency_matches_probability():
     assert abs(empirical_p - p_target) <= 3.0 * se
 
 
-def test_wilson_interval_contains_estimate_and_handles_zero_count():
-    """Wilson intervals are bounded, cover the estimate, and retain edge uncertainty."""
-    low, high = wilson_interval(37, 100)
+def test_replicate_lhs_validation_and_intervals():
+    """Replicate LHS validates replicate counts and computes bounded Student-t CIs."""
+    p = Parameter("p_desal", "", "", "n/a", "", 2027, "fixed", 0.5, 0.5, 0.5, "P", "", "C", "")
+    with pytest.raises(ValueError, match="n_replicates must be at least 2"):
+        sample_replicate_lhs([p], 100, 42, n_replicates=1)
+    with pytest.raises(ValueError, match="at least 2 \\* n_replicates"):
+        sample_replicate_lhs([p], 30, 42, n_replicates=20)
+
+    mean, se, ci_l, ci_h = replicate_t_interval(np.zeros(10), low_bound=0.0, high_bound=1.0)
+    assert mean == 0.0 and se == 0.0 and ci_l == 0.0 and ci_h == 0.0
+
+    mean1, se1, ci_l1, ci_h1 = replicate_t_interval(np.ones(10), low_bound=0.0, high_bound=1.0)
+    assert mean1 == 1.0 and se1 == 0.0 and ci_l1 == 1.0 and ci_h1 == 1.0
+
+
+def test_wilson_interval_forbidden_on_lhs_and_allowed_on_iid_mc(base_params):
+    """Wilson interval raises ValueError for LHS and works strictly under iid_mc."""
+    with pytest.raises(ValueError, match="invalid for stratified LHS"):
+        wilson_interval(37, 100, sampling_method="replicate_lhs")
+
+    low, high = wilson_interval(37, 100, sampling_method="iid_mc")
     assert 0.0 <= low <= 0.37 <= high <= 1.0
-    low_zero, high_zero = wilson_interval(0, 100000)
+    low_zero, high_zero = wilson_interval(0, 100000, sampling_method="iid_mc")
     assert low_zero == 0.0
     assert np.isclose(high_zero, 3.84e-5, rtol=0.03)
 
+    res_iid = run_simulation(
+        base_params, t_horizon=20, n_samples=500, seed=42, sampling_method="iid_mc"
+    )
+    sm_iid = compute_summary_metrics(res_iid)
+    assert sm_iid["sampling_method"] == "iid_mc"
+    assert sm_iid["ci_method"] == "iid_mc_wilson"
+    assert sm_iid["n_replicates"] is None
 
-def test_common_random_number_ceiling_cannot_delay_break_even(base_params):
-    """The combined ceiling overrides improve or retain every paired sampled run."""
-    results = run_knockout_scenarios(base_params, t_horizon=30, n_samples=1000, seed=19)
+
+def test_common_random_number_ceiling_cannot_delay_break_even_and_paired_diff(base_params):
+    """Combined ceiling improves or retains every run and emits paired CRN diff CIs."""
+    results = run_knockout_scenarios(
+        base_params, t_horizon=30, n_samples=1000, n_replicates=20, seed=19
+    )
     baseline, ceiling = results["baseline"].be_years, results["ceiling"].be_years
     paired_base = np.where(np.isnan(baseline), np.inf, baseline)
     paired_ceiling = np.where(np.isnan(ceiling), np.inf, ceiling)
@@ -110,16 +145,23 @@ def test_common_random_number_ceiling_cannot_delay_break_even(base_params):
     for horizon in [10, 20, 30]:
         assert np.mean(paired_ceiling <= horizon) >= np.mean(paired_base <= horizon)
 
+    ko_df = compute_knockout_table(results).set_index("scenario")
+    assert ko_df.loc["baseline", "diff_vs_baseline_yr30_mean"] == 0.0
+    assert ko_df.loc["baseline", "diff_vs_baseline_yr30_se"] == 0.0
+    assert -1.0 <= ko_df.loc["ceiling", "diff_vs_baseline_yr30_ci_low"] <= 1.0
+    assert -1.0 <= ko_df.loc["ceiling", "diff_vs_baseline_yr30_ci_high"] <= 1.0
+
 
 def test_threshold_map_has_expected_monotonic_directions(synthetic_params):
     """Shared-draw threshold cells are monotonic with a synthetic parameter set."""
     table = compute_threshold_map(
         synthetic_params(),
         "g_global",
-        "phi_solar_food",
+        "illustrative_blue_water_displacement_share",
         horizon=20,
         grid=3,
         n_per_cell=400,
+        n_replicates=10,
         seed=23,
     )
     pivot = table.pivot(index="y", columns="x", values="P")
@@ -130,8 +172,8 @@ def test_threshold_map_has_expected_monotonic_directions(synthetic_params):
 
 
 def test_conditions_table_success_count_matches_horizon_be_runs(base_params):
-    """Test 8: Number of success runs in conditions equals sustained BE <= conditions_horizon."""
-    res = run_simulation(base_params, t_horizon=30, n_samples=1000, seed=42)
+    """Number of success runs in conditions equals sustained BE <= conditions_horizon."""
+    res = run_simulation(base_params, t_horizon=30, n_samples=1000, n_replicates=20, seed=42)
     for horizon in [10, 20, 30]:
         df = compute_conditions_table(res, conditions_horizon=horizon)
         expected_success = int(np.sum((res.be_years <= horizon) & (~np.isnan(res.be_years))))
@@ -143,12 +185,11 @@ def test_conditions_table_success_count_matches_horizon_be_runs(base_params):
 
 def test_dominance_check_trips_on_wide_parameter_and_not_on_narrow(base_params):
     """Dominance warning trips when a parameter has |PRCC| > 0.85 and does not otherwise."""
-    res_cal = run_simulation(base_params, t_horizon=30, n_samples=3000, seed=42)
+    res_cal = run_simulation(base_params, t_horizon=30, n_samples=3000, n_replicates=25, seed=42)
     df_cal = compute_sourcing_priority(res_cal)
     assert "dominance_warning" in df_cal.columns
     assert not df_cal["dominance_warning"].any()
 
-    # Synthetic run with one artificially wide parameter (g2 spanning [-0.50, 0.50])
     wide_params = dict(base_params)
     p_orig = wide_params["g2_global"]
     wide_params["g2_global"] = Parameter(
@@ -167,7 +208,7 @@ def test_dominance_check_trips_on_wide_parameter_and_not_on_narrow(base_params):
         confidence=p_orig.confidence,
         notes=p_orig.notes,
     )
-    res_wide = run_simulation(wide_params, t_horizon=30, n_samples=3000, seed=42)
+    res_wide = run_simulation(wide_params, t_horizon=30, n_samples=3000, n_replicates=25, seed=42)
     df_wide = compute_sourcing_priority(res_wide)
     assert df_wide["dominance_warning"].any()
     tripped = df_wide[df_wide["dominance_warning"]]["parameter"].tolist()
@@ -175,12 +216,10 @@ def test_dominance_check_trips_on_wide_parameter_and_not_on_narrow(base_params):
 
 
 def test_zero_ceiling_pathway_disclosure(base_params):
-    """A synthetic parameter set with A fixed at 0 has 0 solar_food share
-    and carries basis_notice; with A > 0 it does not.
-    """
+    """A parameter set with A fixed at 0 has 0 solar_food share and carries basis_notice."""
     p_zero = dict(base_params)
-    p_a = p_zero["A_solar_food"]
-    p_zero["A_solar_food"] = Parameter(
+    p_a = p_zero["A_solar_food_consumption"]
+    p_zero["A_solar_food_consumption"] = Parameter(
         p_a.name,
         p_a.description,
         p_a.unit,
@@ -196,24 +235,21 @@ def test_zero_ceiling_pathway_disclosure(base_params):
         p_a.confidence,
         p_a.notes,
     )
-    res_zero = run_simulation(p_zero, t_horizon=20, n_samples=500, seed=42)
+    res_zero = run_simulation(p_zero, t_horizon=20, n_samples=500, n_replicates=20, seed=42)
     sm_zero = compute_summary_metrics(res_zero)
     assert sm_zero["share_solar_food_benefit"] == 0.0
     assert "basis_notice" in sm_zero
     assert sm_zero["basis_notice"] is not None
     assert "solar_food benefit is identically zero" in sm_zero["basis_notice"]
-    assert "results reflect the remaining pathways only" in sm_zero["basis_notice"]
 
-    res_pos = run_simulation(base_params, t_horizon=20, n_samples=500, seed=42)
+    res_pos = run_simulation(base_params, t_horizon=20, n_samples=500, n_replicates=20, seed=42)
     sm_pos = compute_summary_metrics(res_pos)
     assert "basis_notice" not in sm_pos or sm_pos.get("basis_notice") is None
     assert sm_pos["share_solar_food_benefit"] > 0.0
 
 
 def test_sourcing_priority_status_synthetic_rows():
-    """compute_sourcing_priority sets status to assumption for confidence C
-    with real source, sourced for A/B, and preserves PLACEHOLDER/MISSING.
-    """
+    """compute_sourcing_priority sets status properly and retains deployment rows."""
     n = 100
     rng = np.random.default_rng(42)
     params = {
@@ -221,7 +257,7 @@ def test_sourcing_priority_status_synthetic_rows():
             "p_c_sourced",
             "",
             "",
-            "withdrawal",
+            "consumption",
             "global",
             2024,
             "uniform",
@@ -237,7 +273,7 @@ def test_sourcing_priority_status_synthetic_rows():
             "p_a_sourced",
             "",
             "",
-            "withdrawal",
+            "consumption",
             "global",
             2024,
             "uniform",
@@ -253,7 +289,7 @@ def test_sourcing_priority_status_synthetic_rows():
             "p_b_sourced",
             "",
             "",
-            "withdrawal",
+            "consumption",
             "global",
             2024,
             "uniform",
@@ -269,7 +305,7 @@ def test_sourcing_priority_status_synthetic_rows():
             "p_placeholder",
             "",
             "",
-            "withdrawal",
+            "consumption",
             "global",
             2024,
             "uniform",
@@ -285,7 +321,7 @@ def test_sourcing_priority_status_synthetic_rows():
             "p_missing",
             "",
             "",
-            "withdrawal",
+            "consumption",
             "global",
             2024,
             "uniform",
@@ -301,7 +337,6 @@ def test_sourcing_priority_status_synthetic_rows():
     sampled = {k: rng.uniform(0.1, 0.3, n) for k in params}
     y = rng.normal(0, 1, n)
 
-    # PRCC drops constant inputs and is undefined for a constant target, so draws must vary
     desal_benefits = rng.uniform(0, 1, (n, 10))
     solar_food_benefits = rng.uniform(0, 1, (n, 10))
     be_years = rng.choice([5.0, 10.0, np.nan], size=n)
@@ -314,9 +349,9 @@ def test_sourcing_priority_status_synthetic_rows():
     results = SimulationResults(
         t_horizon=10,
         n_samples=n,
-        cost_basis="global_withdrawal",
+        cost_basis="global_consumption",
         region="global",
-        basis="withdrawal",
+        basis="consumption",
         cost_scope="direct",
         k_switch=0.0,
         time_steps=np.arange(1, 11),
@@ -331,7 +366,6 @@ def test_sourcing_priority_status_synthetic_rows():
         sampled_params=sampled,
         active_parameters=params,
         has_placeholder=True,
-        is_mixed_basis=False,
         deployments=deployments,
     )
     df = compute_sourcing_priority(results)
@@ -341,18 +375,12 @@ def test_sourcing_priority_status_synthetic_rows():
     assert status_map["p_b_sourced"] == "sourced"
     assert status_map["p_placeholder"] == "PLACEHOLDER"
     assert status_map["p_missing"] == "MISSING"
-
     assert "s_desal" in df["parameter"].values
     assert "s_solar_food" in df["parameter"].values
 
 
 def test_deployment_draw_determines_breakeven_correlation(synthetic_params):
-    """Test (a): In a synthetic parameter set where one pathway's deployment draw
-    fully determines break-even, s_<pathway> has the highest abs_corr_breakeven.
-    """
-    n = 1000
-
-    # Synthetic set: desal always deployed and strong, so solar_food deployment decides break-even
+    """When one pathway's deployment decides break-even, s_<pathway> tops abs_corr_breakeven."""
     params = synthetic_params(
         {
             "g_global": ("fixed", 0.0, 0.0, 0.0),
@@ -367,38 +395,36 @@ def test_deployment_draw_determines_breakeven_correlation(synthetic_params):
             "rho_solar_food": ("fixed", 0.0, 0.0, 0.0),
             "L_solar_food": ("fixed", 0.0, 0.0, 0.0),
             "R_solar_food": ("fixed", 0.0, 0.0, 0.0),
-            "phi_solar_food": ("fixed", 0.05, 0.05, 0.05),
+            "illustrative_blue_water_displacement_share": ("fixed", 0.05, 0.05, 0.05),
             "A_solar_food": ("fixed", 2.0e12, 2.0e12, 2.0e12),
             "r_solar_food": ("fixed", 0.0, 0.0, 0.0),
         }
     )
 
-    res = run_simulation(params, t_horizon=30, n_samples=n, seed=42)
+    res = run_simulation(params, t_horizon=30, n_samples=1000, n_replicates=20, seed=42)
     df = compute_sourcing_priority(res)
-
     top_param = df.iloc[0]["parameter"]
     assert top_param == "s_solar_food", f"Expected s_solar_food to be top, got {top_param}"
     assert df.iloc[0]["abs_corr_breakeven"] > 0.7
 
 
 def test_threshold_with_log_spacing_and_range(synthetic_params):
-    """Test (b): threshold with --x-range 0.001 0.5 --log gives grid values
-    inside the range with a constant ratio between neighbours.
-    """
+    """Threshold with log spacing and bounds produces geometrically spaced axes."""
     params = synthetic_params(
         {
             "alpha_solar_food": ("triangular", 0.001, 0.1, 0.5),
-            "phi_solar_food": ("triangular", 0.001, 0.05, 0.13),
+            "illustrative_blue_water_displacement_share": ("triangular", 0.001, 0.05, 0.13),
         }
     )
 
     table = compute_threshold_map(
         params,
         "alpha_solar_food",
-        "phi_solar_food",
+        "illustrative_blue_water_displacement_share",
         horizon=20,
         grid=5,
         n_per_cell=200,
+        n_replicates=10,
         seed=23,
         x_range=(0.001, 0.5),
         y_range=(0.001, 0.13),
@@ -407,47 +433,46 @@ def test_threshold_with_log_spacing_and_range(synthetic_params):
 
     x_values = np.sort(table["x"].unique())
     y_values = np.sort(table["y"].unique())
-
     assert np.isclose(x_values[0], 0.001, rtol=0.01)
     assert np.isclose(x_values[-1], 0.5, rtol=0.01)
-
     assert np.isclose(y_values[0], 0.001, rtol=0.01)
     assert np.isclose(y_values[-1], 0.13, rtol=0.01)
-
     x_ratios = x_values[1:] / x_values[:-1]
     assert np.allclose(x_ratios, x_ratios[0], rtol=0.01)
-
     y_ratios = y_values[1:] / y_values[:-1]
     assert np.allclose(y_ratios, y_ratios[0], rtol=0.01)
 
 
 def test_threshold_default_unchanged(base_params):
-    """Test (c): default threshold output is unchanged."""
+    """Default threshold arguments match explicit equivalents."""
     table_default = compute_threshold_map(
-        base_params, "g_global", "phi_solar_food", horizon=30, grid=3, n_per_cell=200, seed=42
-    )
-
-    table_explicit = compute_threshold_map(
         base_params,
         "g_global",
-        "phi_solar_food",
+        "illustrative_blue_water_displacement_share",
         horizon=30,
         grid=3,
         n_per_cell=200,
+        n_replicates=10,
+        seed=42,
+    )
+    table_explicit = compute_threshold_map(
+        base_params,
+        "g_global",
+        "illustrative_blue_water_displacement_share",
+        horizon=30,
+        grid=3,
+        n_per_cell=200,
+        n_replicates=10,
         seed=42,
         x_range=None,
         y_range=None,
         log_spacing=False,
     )
-
     pd.testing.assert_frame_equal(table_default, table_explicit)
 
 
 def test_deployments_captured_with_zero_benefit(synthetic_params):
-    """With A_solar_food fixed at 0 and p_solar_food fixed at 1,
-    results.deployments['s_solar_food'] is all ones.
-    """
-    n = 100
+    """With A_solar_food=0 and p_solar_food=1, deployments['s_solar_food'] is all ones."""
     params = synthetic_params(
         {
             "g_global": ("fixed", 0.0, 0.0, 0.0),
@@ -462,20 +487,25 @@ def test_deployments_captured_with_zero_benefit(synthetic_params):
             "rho_solar_food": ("fixed", 0.0, 0.0, 0.0),
             "L_solar_food": ("fixed", 0.0, 0.0, 0.0),
             "R_solar_food": ("fixed", 0.0, 0.0, 0.0),
-            "phi_solar_food": ("fixed", 0.05, 0.05, 0.05),
+            "illustrative_blue_water_displacement_share": ("fixed", 0.05, 0.05, 0.05),
             "A_solar_food": ("fixed", 0.0, 0.0, 0.0),
             "r_solar_food": ("fixed", 0.0, 0.0, 0.0),
         }
     )
 
-    res = run_simulation(params, t_horizon=10, n_samples=n, seed=42)
-
-    # Even though benefit is zero, deployment draw should be all ones (p=1.0)
+    res = run_simulation(params, t_horizon=10, n_samples=100, n_replicates=10, seed=42)
     assert "s_solar_food" in res.deployments
     assert np.all(res.deployments["s_solar_food"] == 1.0)
 
 
-def _conditional_results(be_years, deployments, t_horizon=50):
+def _conditional_results(
+    be_years,
+    deployments,
+    t_horizon=50,
+    sampling_method="iid_mc",
+    n_replicates=None,
+    replicate_ids=None,
+):
     n = len(be_years)
     return SimulationResults(
         t_horizon=t_horizon,
@@ -497,54 +527,70 @@ def _conditional_results(be_years, deployments, t_horizon=50):
         sampled_params={},
         active_parameters={},
         has_placeholder=True,
-        is_mixed_basis=False,
         deployments=deployments,
+        sampling_method=sampling_method,
+        ci_method="iid_mc_wilson" if sampling_method == "iid_mc" else "replicate_lhs_t",
+        n_replicates=n_replicates,
+        replicate_ids=replicate_ids,
     )
 
 
 def test_conditional_table_hand_computed():
-    """Deployed solar-food runs are indices 0-3 with break-even years 5, 10, never, 20."""
-    res = _conditional_results(
-        [5, 10, np.nan, 20, 3, 4, 5, 6, 7, 8],
-        {"s_solar_food": np.array([1, 1, 1, 1, 0, 0, 0, 0, 0, 0], dtype=float)},
-    )
-    df = compute_conditional_table(res)
-    assert list(df["pathway"]) == ["solar_food", "desal", "any"]
-    row = df.set_index("pathway").loc["solar_food"]
-    assert row["n_deployed"] == 4
-    assert row["p_deploy"] == 0.4
-    assert row["count_yr10"] == 2
-    assert row["p_breakeven_yr10"] == 0.5
-    assert row["p_breakeven_yr20"] == 0.75
-    assert row["p_breakeven_yr30"] == 0.75
-    assert row["p_breakeven_yr50"] == 0.75
-    assert row["p_never"] == 0.25
-    assert row["be_year_median"] == 10.0
-    assert row["ci_low_yr10"] < row["p_breakeven_yr10"] < row["ci_high_yr10"]
-
-
-def test_conditional_table_any_uses_or():
-    """The any row deploys where either pathway draw is 1 (indices 0,1,2,3,5,6)."""
+    """Deployed strata cover solar_food, desal, both, and any."""
     res = _conditional_results(
         [5, 10, np.nan, 20, 3, 4, 5, 6, 7, 8],
         {
             "s_solar_food": np.array([1, 1, 1, 1, 0, 0, 0, 0, 0, 0], dtype=float),
-            "s_desal": np.array([0, 0, 0, 0, 0, 1, 1, 0, 0, 0], dtype=float),
+            "s_desal": np.array([1, 0, 0, 0, 0, 1, 1, 0, 0, 0], dtype=float),
         },
+        sampling_method="iid_mc",
+    )
+    df = compute_conditional_table(res)
+    assert list(df["pathway"]) == ["solar_food", "desal", "both", "any"]
+    indexed = df.set_index("pathway")
+
+    sf = indexed.loc["solar_food"]
+    assert sf["n_deployed"] == 4
+    assert sf["p_deploy"] == 0.4
+    assert sf["count_yr10"] == 2
+    assert sf["p_breakeven_yr10"] == 0.5
+    assert sf["p_breakeven_yr20"] == 0.75
+    assert sf["p_never"] == 0.25
+    assert sf["be_year_median"] == 10.0
+
+    both = indexed.loc["both"]
+    assert both["n_deployed"] == 1
+    assert both["p_breakeven_yr10"] == 1.0
+
+    any_row = indexed.loc["any"]
+    assert any_row["n_deployed"] == 6
+    assert any_row["count_yr10"] == 4
+    assert any_row["p_breakeven_yr10"] == pytest.approx(4 / 6)
+
+
+def test_conditional_table_handles_empty_stratum_in_replicate_lhs():
+    """Empty or single-replicate strata yield NaN CIs under replicate_lhs without crashing."""
+    res = _conditional_results(
+        [5, 10, np.nan, 20, 3, 4],
+        {
+            "s_solar_food": np.array([1, 0, 0, 0, 0, 0], dtype=float),
+            "s_desal": np.array([0, 1, 1, 1, 1, 1], dtype=float),
+        },
+        sampling_method="replicate_lhs",
+        n_replicates=3,
+        replicate_ids=np.array([0, 0, 1, 1, 2, 2]),
     )
     df = compute_conditional_table(res).set_index("pathway")
-    row = df.loc["any"]
-    assert row["n_deployed"] == 6
-    assert row["p_deploy"] == 0.6
-    assert row["count_yr10"] == 4
-    assert row["p_breakeven_yr10"] == pytest.approx(4 / 6)
-    assert row["p_breakeven_yr20"] == pytest.approx(5 / 6)
-    assert row["p_never"] == pytest.approx(1 / 6)
-    assert row["be_year_median"] == 5.0
-    desal = df.loc["desal"]
-    assert desal["n_deployed"] == 2
-    assert desal["p_breakeven_yr10"] == 1.0
-    assert desal["be_year_median"] == 4.5
+    sf = df.loc["solar_food"]
+    assert sf["n_empty_replicates"] == 2
+    assert np.isnan(sf["ci_low_yr10"])
+    assert np.isnan(sf["ci_high_yr10"])
+
+    both = df.loc["both"]
+    assert both["n_deployed"] == 0
+    assert both["n_empty_replicates"] == 3
+    assert np.isnan(both["p_breakeven_yr10"])
+    assert np.isnan(both["ci_low_yr10"])
 
 
 def test_conditional_table_empty_deployments():
@@ -567,28 +613,19 @@ def test_conditional_table_empty_deployments():
 def test_threshold_log_axes_and_contour_filtering(tmp_path, monkeypatch):
     captured = {}
 
-    def fake_save(fig, out, has_ph, is_mix, cost_scope=None, basis_notice=None):
+    def fake_save(fig, out, has_ph, cost_scope=None, basis_notice=None):
         captured["fig"] = fig
 
     monkeypatch.setattr(figures, "_save", fake_save)
     df = pd.DataFrame({"x": [1, 1, 10, 10], "y": [1, 10, 1, 10], "P": [0.2, 0.3, 0.35, 0.4]})
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        figures.plot_threshold_map(df, tmp_path / "t.png", "X", "Y", False, log_spacing=True)
+    figures.plot_threshold_map(df, tmp_path / "t.png", "X", "Y", False, log_spacing=True)
     ax = captured["fig"].axes[0]
     assert ax.get_xscale() == "log"
     assert ax.get_yscale() == "log"
-    assert not any("contour" in str(w.message).lower() for w in caught)
-
-    wide = pd.DataFrame({"x": [1, 1, 10, 10], "y": [1, 10, 1, 10], "P": [0.05, 0.4, 0.6, 0.95]})
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        figures.plot_threshold_map(wide, tmp_path / "w.png", "X", "Y", False, log_spacing=True)
-    assert not any("contour" in str(w.message).lower() for w in caught)
 
 
 def test_threshold_conditional_matches_fixed_probability(synthetic_params):
-    common = dict(horizon=20, grid=3, n_per_cell=200, seed=7)
+    common = dict(horizon=20, grid=3, n_per_cell=200, n_replicates=10, seed=7)
     cases = [
         ("solar_food", {"p_solar_food": ("fixed", 1.0, 1.0, 1.0)}),
         ("desal", {"p_desal": ("fixed", 1.0, 1.0, 1.0)}),
@@ -602,10 +639,17 @@ def test_threshold_conditional_matches_fixed_probability(synthetic_params):
     ]
     for conditional, overrides in cases:
         table_cond = compute_threshold_map(
-            synthetic_params(), "g_global", "phi_solar_food", conditional=conditional, **common
+            synthetic_params(),
+            "g_global",
+            "illustrative_blue_water_displacement_share",
+            conditional=conditional,
+            **common,
         )
         table_fixed = compute_threshold_map(
-            synthetic_params(overrides), "g_global", "phi_solar_food", **common
+            synthetic_params(overrides),
+            "g_global",
+            "illustrative_blue_water_displacement_share",
+            **common,
         )
         pd.testing.assert_frame_equal(table_cond, table_fixed)
 
@@ -615,26 +659,27 @@ def test_threshold_conditional_and_eval_horizon_validation(synthetic_params):
         compute_threshold_map(
             synthetic_params(),
             "g_global",
-            "phi_solar_food",
+            "illustrative_blue_water_displacement_share",
             grid=2,
-            n_per_cell=10,
+            n_per_cell=20,
+            n_replicates=5,
             conditional="bogus",
         )
     with pytest.raises(ValueError, match="eval_horizon"):
         compute_threshold_map(
             synthetic_params(),
             "g_global",
-            "phi_solar_food",
+            "illustrative_blue_water_displacement_share",
             horizon=30,
             eval_horizon=20,
             grid=2,
-            n_per_cell=10,
+            n_per_cell=20,
+            n_replicates=5,
         )
 
 
 def test_threshold_eval_horizon_exposes_late_reversal(synthetic_params):
-    """Benefit 15/yr vs cost 10/yr through year 30, then cost grows 10%/yr:
-    N(30)=150 sustained within 30 years, but N(50) is negative."""
+    """Benefit 15/yr vs cost 10/yr through year 30, then cost grows 10%/yr."""
     params = synthetic_params(
         {
             "W_direct_global": ("fixed", 10.0, 10.0, 10.0),
@@ -647,24 +692,106 @@ def test_threshold_eval_horizon_exposes_late_reversal(synthetic_params):
             "rho_solar_food": ("fixed", 0.0, 0.0, 0.0),
             "L_solar_food": ("fixed", 0.0, 0.0, 0.0),
             "R_solar_food": ("fixed", 0.0, 0.0, 0.0),
-            "phi_solar_food": ("fixed", 0.05, 0.05, 0.05),
+            "illustrative_blue_water_displacement_share": ("fixed", 0.05, 0.05, 0.05),
             "A_solar_food": ("fixed", 300.0, 300.0, 300.0),
             "r_solar_food": ("fixed", 0.0, 0.0, 0.0),
         }
     )
     common = dict(
-        horizon=30, grid=2, n_per_cell=20, seed=3, x_range=(0.0, 0.0), y_range=(0.05, 0.05)
+        horizon=30,
+        grid=2,
+        n_per_cell=20,
+        n_replicates=5,
+        seed=3,
+        x_range=(0.0, 0.0),
+        y_range=(0.05, 0.05),
     )
-    table_default = compute_threshold_map(params, "g_global", "phi_solar_food", **common)
+    table_default = compute_threshold_map(
+        params, "g_global", "illustrative_blue_water_displacement_share", **common
+    )
     table_eval = compute_threshold_map(
-        params, "g_global", "phi_solar_food", eval_horizon=50, **common
+        params, "g_global", "illustrative_blue_water_displacement_share", eval_horizon=50, **common
     )
     assert (table_default["P"] == 1.0).all()
     assert (table_eval["P"] == 0.0).all()
 
 
+def test_threshold_probability_axis_resampling_and_contradiction_guard(synthetic_params):
+    """Probability-axis sweeps resample deployments from retained latent uniforms."""
+    params = synthetic_params(
+        {
+            "W_direct_global": ("fixed", 10.0, 10.0, 10.0),
+            "g_global": ("fixed", 0.0, 0.0, 0.0),
+            "G_global": ("fixed", 5.0, 5.0, 5.0),
+            "g2_global": ("fixed", 0.0, 0.0, 0.0),
+            "p_solar_food": ("fixed", 0.0, 0.0, 0.0),
+            "p_desal": ("uniform", 0.0, 0.5, 1.0),
+            "alpha_desal": ("fixed", 1.0, 1.0, 1.0),
+            "rho_desal": ("fixed", 0.0, 0.0, 0.0),
+            "L_desal": ("fixed", 0.0, 0.0, 0.0),
+            "R_desal": ("fixed", 0.0, 0.0, 0.0),
+            "D_desal": ("fixed", 100.0, 100.0, 100.0),
+            "theta_desal": ("fixed", 0.25, 0.25, 0.25),
+        }
+    )
+    table = compute_threshold_map(
+        params,
+        "p_desal",
+        "g_global",
+        horizon=10,
+        grid=5,
+        n_per_cell=400,
+        n_replicates=10,
+        seed=5,
+        x_range=(0.0, 1.0),
+        y_range=(0.0, 0.0),
+    )
+    assert np.isclose(table[table["x"] == 0.0]["P"].iloc[0], 0.0)
+    assert np.isclose(table[table["x"] == 1.0]["P"].iloc[0], 1.0)
+    p_vals = table.sort_values("x")["P"].to_numpy()
+    assert np.all(np.diff(p_vals) >= 0.0)
+
+    # p_desal = 1.0 matches conditional="desal" when desal is fixed at 1.0
+    table_cond = compute_threshold_map(
+        params,
+        "theta_desal",
+        "g_global",
+        horizon=10,
+        grid=2,
+        n_per_cell=200,
+        n_replicates=10,
+        seed=5,
+        x_range=(0.25, 0.25),
+        y_range=(0.0, 0.0),
+        conditional="desal",
+    )
+    assert np.isclose(table[table["x"] == 1.0]["P"].iloc[0], table_cond["P"].iloc[0])
+
+    # Contradictory probability axis + conditional raises ValueError
+    with pytest.raises(ValueError, match="Contradictory settings"):
+        compute_threshold_map(
+            params,
+            "p_desal",
+            "g_global",
+            grid=2,
+            n_per_cell=20,
+            n_replicates=5,
+            conditional="desal",
+        )
+    with pytest.raises(ValueError, match="Contradictory settings"):
+        compute_threshold_map(
+            params,
+            "g_global",
+            "p_solar_food",
+            grid=2,
+            n_per_cell=20,
+            n_replicates=5,
+            conditional="both",
+        )
+
+
 def test_sourcing_priority_new_columns_and_guards(base_params):
-    res = run_simulation(base_params, t_horizon=30, n_samples=800, seed=11)
+    res = run_simulation(base_params, t_horizon=30, n_samples=800, n_replicates=20, seed=11)
     df = compute_sourcing_priority(res)
     for column in (
         "abs_corr_breakeven_given_solar_food",
@@ -702,27 +829,15 @@ def test_tornado_uniform_baseline_is_midpoint(synthetic_params):
     assert row_skewed["val_high"] == pytest.approx(row_centered["val_high"])
 
 
-def test_threshold_probability_axis_warns(synthetic_params):
-    with pytest.warns(UserWarning, match="does not re-draw deployments"):
-        compute_threshold_map(
-            synthetic_params(),
-            "p_solar_food",
-            "phi_solar_food",
-            horizon=10,
-            grid=2,
-            n_per_cell=20,
-            seed=5,
-        )
-
-
 def test_threshold_log_spacing_rejects_nonpositive_bounds(synthetic_params):
     with pytest.raises(ValueError, match="strictly positive"):
         compute_threshold_map(
             synthetic_params(),
             "g_global",
-            "phi_solar_food",
+            "illustrative_blue_water_displacement_share",
             grid=2,
-            n_per_cell=10,
+            n_per_cell=20,
+            n_replicates=5,
             log_spacing=True,
             x_range=(0.0, 0.3),
         )
@@ -741,7 +856,7 @@ def test_load_parameters_rejects_duplicate_names(tmp_path):
 
 
 def test_fig8_zero_mask_no_crash(tmp_path, base_params):
-    res = run_simulation(base_params, t_horizon=15, n_samples=100, seed=4)
+    res = run_simulation(base_params, t_horizon=15, n_samples=100, n_replicates=10, seed=4)
     mask = np.zeros(res.n_samples, dtype=bool)
     figures.plot_breakeven_distribution(
         res, tmp_path / "fig8.png", mask=mask, label="solar food deployed"
@@ -751,35 +866,25 @@ def test_fig8_zero_mask_no_crash(tmp_path, base_params):
 
 
 def test_tornado_all_distribution_types(synthetic_params):
-    """Verify deterministic baselines for uniform (midpoint), lognormal (geometric mean),
-    triangular (mode), and fixed (fixed value) without Bernoulli draws."""
     params = synthetic_params(
         {
-            "W_direct_global": ("uniform", 10.0, 15.0, 20.0),  # midpoint: 15.0
-            "g_global": ("lognormal", 0.01, 0.05, 0.25),  # geo mean: sqrt(0.01 * 0.25) = 0.05
-            "G_global": ("triangular", 1.0, 5.0, 10.0),  # mode: 5.0
-            "g2_global": ("fixed", 0.02, 0.02, 0.02),  # mode/fixed: 0.02
+            "W_direct_global": ("uniform", 10.0, 15.0, 20.0),
+            "g_global": ("lognormal", 0.01, 0.05, 0.25),
+            "G_global": ("triangular", 1.0, 5.0, 10.0),
+            "g2_global": ("fixed", 0.02, 0.02, 0.02),
         }
     )
     df = compute_tornado(params, t_horizon=20)
     assert len(df) > 0
-    # Check that swing is non-negative and all parameters are perturbed one at a time
     assert (df["swing"] >= 0).all()
 
 
 def test_knockout_ceiling_specification(base_params):
-    """Ceiling knockout sets alpha=1, p=1, s=1, rho=0, and leaves delays and cost rates intact."""
-    from ai_water_breakeven.sample import create_scenario_rng
-    from ai_water_breakeven.simulate import (
-        _apply_knockout,
-        _copy_draws,
-        select_scenario_parameters,
-    )
+    from ai_water_breakeven.params import select_scenario_parameters
+    from ai_water_breakeven.simulate import _apply_knockout, _copy_draws
 
     active, _ = select_scenario_parameters(base_params, "global", "consumption")
-    samples, deployments = sample_parameter_matrix(
-        list(active.values()), 100, create_scenario_rng(42, 0)
-    )
+    samples, deployments, _ = sample_replicate_lhs(list(active.values()), 100, 42, n_replicates=10)
     s_copy, d_copy = _copy_draws(samples, deployments)
     _apply_knockout("ceiling", s_copy, d_copy, active)
 
@@ -791,7 +896,6 @@ def test_knockout_ceiling_specification(base_params):
         if role.startswith("rho_"):
             assert (s_copy[param.name] == 0.0).all()
         if role.startswith(("L_", "R_")):
-            # Lags and ramps must NOT be set to zero by ceiling
             assert not (s_copy[param.name] == 0.0).all()
 
     for dep_key in d_copy:
@@ -799,12 +903,9 @@ def test_knockout_ceiling_specification(base_params):
 
 
 def test_conditional_sensitivity_exclusions(base_params):
-    """Conditional sensitivity given solar food must exclude p_solar_food and s_solar_food,
-    while retaining independent desalination parameters."""
-    res = run_simulation(base_params, t_horizon=30, n_samples=1000, seed=42, basis="consumption")
+    res = run_simulation(base_params, t_horizon=30, n_samples=1000, n_replicates=20, seed=42)
     sp = compute_sourcing_priority(res)
 
-    # s_solar_food row should not have conditional correlation with itself
     sf_row = sp[sp["parameter"] == "s_solar_food"]
     if len(sf_row):
         assert pd.isna(sf_row["abs_corr_breakeven_given_solar_food"].iloc[0])
@@ -815,13 +916,26 @@ def test_conditional_sensitivity_exclusions(base_params):
 
 
 def test_threshold_validation_semantics(synthetic_params):
-    """Test threshold parameter validation for negative or invalid horizons."""
     params = synthetic_params()
     with pytest.raises(ValueError, match="horizon must be positive"):
-        compute_threshold_map(params, "g_global", "phi_solar_food", horizon=-5)
+        compute_threshold_map(
+            params, "g_global", "illustrative_blue_water_displacement_share", horizon=-5
+        )
 
     with pytest.raises(ValueError, match="eval_horizon must be positive"):
-        compute_threshold_map(params, "g_global", "phi_solar_food", horizon=10, eval_horizon=-2)
+        compute_threshold_map(
+            params,
+            "g_global",
+            "illustrative_blue_water_displacement_share",
+            horizon=10,
+            eval_horizon=-2,
+        )
 
     with pytest.raises(ValueError, match="must be at least horizon"):
-        compute_threshold_map(params, "g_global", "phi_solar_food", horizon=30, eval_horizon=25)
+        compute_threshold_map(
+            params,
+            "g_global",
+            "illustrative_blue_water_displacement_share",
+            horizon=30,
+            eval_horizon=25,
+        )

@@ -1,12 +1,12 @@
 """Vectorized Monte Carlo simulation and sensitivity analysis."""
 
-import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, Tuple
 
 import numpy as np
 import pandas as pd
 from scipy.stats import binomtest, rankdata
+from scipy.stats import t as student_t
 
 from ai_water_breakeven.model import (
     calc_benefit_desal,
@@ -16,11 +16,17 @@ from ai_water_breakeven.model import (
     find_annual_crossover,
     find_sustained_breakeven,
 )
-from ai_water_breakeven.params import Parameter, resolve_region_basis, select_scenario_parameters
+from ai_water_breakeven.params import (
+    Parameter,
+    resolve_region_basis,
+    select_scenario_parameters,
+    validate_parameters,
+)
 from ai_water_breakeven.sample import (
-    create_scenario_rng,
+    VALID_SAMPLING_METHODS,
+    sample_iid_mc,
     sample_inverse_cdf,
-    sample_parameter_matrix,
+    sample_replicate_lhs,
 )
 
 
@@ -45,35 +51,85 @@ class SimulationResults:
     sampled_params: Dict[str, np.ndarray]
     active_parameters: Dict[str, Parameter]
     has_placeholder: bool
-    is_mixed_basis: bool
     deployments: Dict[str, np.ndarray] = field(default_factory=dict)
     basis_notice: str | None = None
     start_year: int = 2027
+    sampling_method: str = "replicate_lhs"
+    ci_method: str = "replicate_lhs_t"
+    n_replicates: int | None = 25
+    replicate_ids: np.ndarray | None = None
+
+
+def _resolve_sampling_method(sampling_method: str) -> tuple[str, str]:
+    method = sampling_method.strip().lower()
+    if method not in VALID_SAMPLING_METHODS:
+        raise ValueError(
+            f"Unsupported sampling_method '{sampling_method}'. "
+            f"Choose from {sorted(VALID_SAMPLING_METHODS)}."
+        )
+    ci_method = "replicate_lhs_t" if method == "replicate_lhs" else "iid_mc_wilson"
+    return method, ci_method
+
+
+def _draw_scenario_inputs(
+    params: list[Parameter],
+    n_samples: int,
+    seed: int,
+    scenario_idx: int,
+    sampling_method: str,
+    n_replicates: int,
+    *,
+    return_latents: bool = False,
+) -> tuple[
+    Dict[str, np.ndarray],
+    Dict[str, np.ndarray],
+    Dict[str, np.ndarray] | None,
+    np.ndarray | None,
+]:
+    method, _ = _resolve_sampling_method(sampling_method)
+    if method == "replicate_lhs":
+        sampled, deployments, latents, rep_ids = sample_replicate_lhs(
+            params,
+            n_samples,
+            seed,
+            n_replicates=n_replicates,
+            scenario_idx=scenario_idx,
+            return_latents=True,
+        )
+        return sampled, deployments, (latents if return_latents else None), rep_ids
+    sampled, deployments, latents = sample_iid_mc(
+        params, n_samples, seed, scenario_idx=scenario_idx, return_latents=True
+    )
+    return sampled, deployments, (latents if return_latents else None), None
 
 
 def run_simulation(
     params: Dict[str, Parameter],
     t_horizon: int = 50,
-    n_samples: int = 100000,
+    n_samples: int = 25000,
     k_switch: float = 0.0,
     cost_basis: str | None = None,
     seed: int = 42,
     scenario_idx: int = 0,
-    allow_mixed_basis: bool = False,
     region: str | None = None,
-    basis: str = "withdrawal",
+    basis: str = "consumption",
     start_year: int = 2027,
+    sampling_method: str = "replicate_lhs",
+    n_replicates: int = 25,
 ) -> SimulationResults:
     """Execute vectorized Monte Carlo break-even simulation across an (N, T) array."""
     scenario_region, scenario_basis = resolve_region_basis(region or "global", basis, cost_basis)
-    active, missing = select_scenario_parameters(params, scenario_region, scenario_basis)
-    if missing:
-        raise ValueError(
-            f"Missing rows for region={scenario_region}, basis={scenario_basis}: "
-            f"{', '.join(missing)}"
-        )
-    raw_samples, deployments = sample_parameter_matrix(
-        list(active.values()), n_samples, create_scenario_rng(seed, scenario_idx)
+    validate_parameters(params, region=scenario_region, basis=scenario_basis, strict=False)
+    active, _ = select_scenario_parameters(params, scenario_region, scenario_basis)
+    method, ci_method = _resolve_sampling_method(sampling_method)
+    raw_samples, deployments, _, rep_ids = _draw_scenario_inputs(
+        list(active.values()),
+        n_samples,
+        seed,
+        scenario_idx,
+        method,
+        n_replicates,
+        return_latents=False,
     )
     return _evaluate_samples(
         active,
@@ -84,6 +140,10 @@ def run_simulation(
         scenario_region,
         scenario_basis,
         start_year=start_year,
+        sampling_method=method,
+        ci_method=ci_method,
+        n_replicates=n_replicates if method == "replicate_lhs" else None,
+        replicate_ids=rep_ids,
     )
 
 
@@ -96,6 +156,10 @@ def _evaluate_samples(
     scenario_region: str,
     scenario_basis: str,
     start_year: int = 2027,
+    sampling_method: str = "replicate_lhs",
+    ci_method: str = "replicate_lhs_t",
+    n_replicates: int | None = 25,
+    replicate_ids: np.ndarray | None = None,
 ) -> SimulationResults:
     """Evaluate pre-drawn inputs, keeping sampling separate from scenario modifications."""
     t_steps = np.arange(1, t_horizon + 1)
@@ -123,7 +187,7 @@ def _evaluate_samples(
     bf = calc_benefit_solar_food(
         deployments["s_solar_food"][:, None],
         s["alpha_solar_food"][:, None],
-        s["phi_solar_food"][:, None],
+        s["illustrative_blue_water_displacement_share"][:, None],
         s["A_solar_food"][:, None],
         s["r_solar_food"][:, None],
         s["L_solar_food"][:, None],
@@ -139,7 +203,11 @@ def _evaluate_samples(
         else ("direct only" if k_switch == 0 else "direct + electricity")
     )
     gross_d = s["D_desal"] * s["theta_desal"]
-    gross_sf = s["phi_solar_food"] * s["A_solar_food"] * (1.0 - s["r_solar_food"])
+    gross_sf = (
+        s["illustrative_blue_water_displacement_share"]
+        * s["A_solar_food"]
+        * (1.0 - s["r_solar_food"])
+    )
     notices = []
     if float(np.max(gross_d)) == 0.0:
         notices.append(
@@ -154,29 +222,34 @@ def _evaluate_samples(
     basis_notice = "; ".join(notices) if notices else None
 
     return SimulationResults(
-        t_horizon,
-        len(next(iter(raw_samples.values()))),
-        f"{scenario_region}_{scenario_basis}",
-        scenario_region,
-        scenario_basis,
-        cost_scope,
-        k_switch,
-        t_steps,
-        nb,
-        find_sustained_breakeven(nb),
-        find_annual_crossover(tot, c),
-        nb[:, -1],
-        bd,
-        bf,
-        c,
-        s["W_direct"] + (1.0 if scenario_region == "global" else k_switch) * s["W_indirect"],
-        raw_samples,
-        active,
-        any(p.is_placeholder_or_missing for p in active.values()),
-        False,
-        deployments,
-        basis_notice,
+        t_horizon=t_horizon,
+        n_samples=len(next(iter(raw_samples.values()))),
+        cost_basis=f"{scenario_region}_{scenario_basis}",
+        region=scenario_region,
+        basis=scenario_basis,
+        cost_scope=cost_scope,
+        k_switch=k_switch,
+        time_steps=t_steps,
+        net_balance_trajectories=nb,
+        be_years=find_sustained_breakeven(nb),
+        crossover_years=find_annual_crossover(tot, c),
+        final_net_balances=nb[:, -1],
+        desal_benefits=bd,
+        solar_food_benefits=bf,
+        cost_trajectories=c,
+        cost_at_zero=(
+            s["W_direct"] + (1.0 if scenario_region == "global" else k_switch) * s["W_indirect"]
+        ),
+        sampled_params=raw_samples,
+        active_parameters=active,
+        has_placeholder=any(p.is_placeholder_or_missing for p in active.values()),
+        deployments=deployments,
+        basis_notice=basis_notice,
         start_year=start_year,
+        sampling_method=sampling_method,
+        ci_method=ci_method,
+        n_replicates=n_replicates,
+        replicate_ids=replicate_ids,
     )
 
 
@@ -251,51 +324,193 @@ KNOCKOUT_SCENARIOS = (
 )
 
 
+def wilson_interval(
+    count: int, n_samples: int, *, sampling_method: str = "iid_mc"
+) -> tuple[float, float]:
+    """Return the binomial 95% Wilson interval strictly for i.i.d. Monte Carlo draws."""
+    if sampling_method != "iid_mc":
+        raise ValueError(
+            "Wilson binomial intervals are invalid for stratified LHS draws; "
+            "use replicate_t_interval or sampling_method='iid_mc'."
+        )
+    if n_samples <= 0:
+        raise ValueError("n_samples must be positive")
+    ci = binomtest(count, n_samples).proportion_ci(confidence_level=0.95, method="wilson")
+    return float(ci.low), float(ci.high)
+
+
+def replicate_t_interval(
+    values: np.ndarray, *, low_bound: float = 0.0, high_bound: float = 1.0
+) -> tuple[float, float, float, float]:
+    """Return (mean, se, ci_low, ci_high) via Student-t across independent replicates."""
+    arr = np.asarray(values, dtype=float)
+    valid = arr[np.isfinite(arr)]
+    k = len(valid)
+    if k < 2:
+        mean_val = float(valid[0]) if k == 1 else float(np.nan)
+        return mean_val, float(np.nan), float(np.nan), float(np.nan)
+    mean = float(np.mean(valid))
+    se = float(np.std(valid, ddof=1) / np.sqrt(k))
+    if se == 0.0:
+        clamped = float(np.clip(mean, low_bound, high_bound))
+        return mean, 0.0, clamped, clamped
+    t_crit = float(student_t.ppf(0.975, df=k - 1))
+    ci_low = float(np.clip(mean - t_crit * se, low_bound, high_bound))
+    ci_high = float(np.clip(mean + t_crit * se, low_bound, high_bound))
+    return mean, se, ci_low, ci_high
+
+
+def _replicate_proportion_estimates(
+    indicator: np.ndarray, replicate_ids: np.ndarray, n_replicates: int
+) -> np.ndarray:
+    """Compute per-replicate sample proportions across replicate IDs 0..K-1."""
+    est = np.full(n_replicates, np.nan, dtype=float)
+    for rep_idx in range(n_replicates):
+        mask = replicate_ids == rep_idx
+        if np.any(mask):
+            est[rep_idx] = float(np.mean(indicator[mask]))
+    return est
+
+
+def _indicator_for_event(be_years: np.ndarray, horizon: int | None) -> np.ndarray:
+    if horizon is None:
+        return np.isnan(be_years).astype(float)
+    return ((~np.isnan(be_years)) & (be_years <= horizon)).astype(float)
+
+
+def _interval_from_results(
+    res: SimulationResults,
+    indicator: np.ndarray,
+) -> tuple[float, float | None, float, float]:
+    """Return (estimate, se, ci_low, ci_high) honoring the simulation sampling design."""
+    if res.sampling_method == "replicate_lhs":
+        if res.replicate_ids is None or res.n_replicates is None:
+            raise ValueError("replicate_lhs results require replicate_ids and n_replicates")
+        rep_vals = _replicate_proportion_estimates(indicator, res.replicate_ids, res.n_replicates)
+        mean, se, ci_low, ci_high = replicate_t_interval(rep_vals, low_bound=0.0, high_bound=1.0)
+        count = int(np.sum(indicator))
+        se_out = None if (count == 0 or count == res.n_samples) else se
+        return mean, se_out, ci_low, ci_high
+
+    count = int(np.sum(indicator))
+    prob = count / res.n_samples
+    ci_low, ci_high = wilson_interval(count, res.n_samples, sampling_method=res.sampling_method)
+    se_out = (
+        float(np.sqrt(prob * (1.0 - prob) / res.n_samples)) if 0 < count < res.n_samples else None
+    )
+    return prob, se_out, ci_low, ci_high
+
+
 def run_knockout_scenarios(
     params: Dict[str, Parameter],
     t_horizon: int = 50,
-    n_samples: int = 100000,
+    n_samples: int = 25000,
     k_switch: float = 0.0,
     seed: int = 42,
     region: str = "global",
-    basis: str = "withdrawal",
+    basis: str = "consumption",
     start_year: int = 2027,
+    sampling_method: str = "replicate_lhs",
+    n_replicates: int = 25,
 ) -> Dict[str, SimulationResults]:
-    """Evaluate deterministic knockout columns against one shared Latin-hypercube draw."""
-    active, missing = select_scenario_parameters(params, region, basis)
-    if missing:
-        raise ValueError(f"Missing rows for region={region}, basis={basis}: {', '.join(missing)}")
-    base_samples, base_deployments = sample_parameter_matrix(
-        list(active.values()), n_samples, create_scenario_rng(seed, 0)
+    """Evaluate deterministic knockout columns against paired common-random-number draws."""
+    validate_parameters(params, region=region, basis=basis, strict=False)
+    active, _ = select_scenario_parameters(params, region, basis)
+    method, ci_method = _resolve_sampling_method(sampling_method)
+    base_samples, base_deployments, _, rep_ids = _draw_scenario_inputs(
+        list(active.values()),
+        n_samples,
+        seed,
+        0,
+        method,
+        n_replicates,
+        return_latents=False,
     )
     results: Dict[str, SimulationResults] = {}
     for name in KNOCKOUT_SCENARIOS:
         samples, deployments = _copy_draws(base_samples, base_deployments)
         _apply_knockout(name, samples, deployments, active)
         results[name] = _evaluate_samples(
-            active, samples, deployments, t_horizon, k_switch, region, basis, start_year=start_year
+            active,
+            samples,
+            deployments,
+            t_horizon,
+            k_switch,
+            region,
+            basis,
+            start_year=start_year,
+            sampling_method=method,
+            ci_method=ci_method,
+            n_replicates=n_replicates if method == "replicate_lhs" else None,
+            replicate_ids=rep_ids,
         )
     return results
 
 
+def _paired_diff_stats(
+    base_res: SimulationResults,
+    ko_res: SimulationResults,
+    horizon: int | None,
+) -> tuple[float, float, float, float]:
+    """Compute paired (baseline - knockout) probability difference mean, SE, and 95% CI."""
+    base_ind = _indicator_for_event(base_res.be_years, horizon)
+    ko_ind = _indicator_for_event(ko_res.be_years, horizon)
+    if base_res.sampling_method == "replicate_lhs":
+        if base_res.replicate_ids is None or base_res.n_replicates is None:
+            raise ValueError("replicate_lhs results require replicate_ids and n_replicates")
+        base_rep = _replicate_proportion_estimates(
+            base_ind, base_res.replicate_ids, base_res.n_replicates
+        )
+        ko_rep = _replicate_proportion_estimates(
+            ko_ind, base_res.replicate_ids, base_res.n_replicates
+        )
+        delta_k = base_rep - ko_rep
+        return replicate_t_interval(delta_k, low_bound=-1.0, high_bound=1.0)
+
+    diffs = base_ind - ko_ind
+    mean = float(np.mean(diffs))
+    se = float(np.std(diffs, ddof=1) / np.sqrt(len(diffs))) if len(diffs) > 1 else 0.0
+    ci_low = float(np.clip(mean - 1.959963984540054 * se, -1.0, 1.0))
+    ci_high = float(np.clip(mean + 1.959963984540054 * se, -1.0, 1.0))
+    return mean, se, ci_low, ci_high
+
+
 def _knockout_row(
     name: str,
+    result: SimulationResults,
     summary: Dict[str, Any],
+    baseline_result: SimulationResults,
     baseline_summary: Dict[str, Any],
     t_horizon: int,
     basis_notice: str | None,
 ) -> Dict[str, Any]:
-    """Build one knockout table row from precomputed summaries (shared by CLI streaming)."""
-    row: Dict[str, Any] = {"scenario": name}
+    """Build one knockout table row with paired difference uncertainty intervals."""
+    row: Dict[str, Any] = {
+        "scenario": name,
+        "sampling_method": result.sampling_method,
+        "ci_method": result.ci_method,
+        "n_replicates": result.n_replicates,
+    }
     for horizon in [10, 20, 30, 50]:
         if horizon <= t_horizon:
             for prefix in ("p_breakeven", "ci_low", "ci_high"):
                 row[f"{prefix}_yr{horizon}"] = summary[f"{prefix}_yr{horizon}"]
+            d_mean, d_se, d_low, d_high = _paired_diff_stats(baseline_result, result, horizon)
+            row[f"diff_vs_baseline_yr{horizon}_mean"] = d_mean
+            row[f"diff_vs_baseline_yr{horizon}_se"] = d_se
+            row[f"diff_vs_baseline_yr{horizon}_ci_low"] = d_low
+            row[f"diff_vs_baseline_yr{horizon}_ci_high"] = d_high
+
+    never_mean, never_se, never_low, never_high = _paired_diff_stats(baseline_result, result, None)
     row.update(
         {
             "p_never": summary["p_never"],
             "ci_low_never": summary["ci_low_never"],
             "ci_high_never": summary["ci_high_never"],
+            "diff_vs_baseline_never_mean": never_mean,
+            "diff_vs_baseline_never_se": never_se,
+            "diff_vs_baseline_never_ci_low": never_low,
+            "diff_vs_baseline_never_ci_high": never_high,
             "be_year_median": summary["be_year_median"],
             "n_T_p5": summary["n_T_p5"],
             "n_T_p50": summary["n_T_p50"],
@@ -313,13 +528,20 @@ def _knockout_row(
 
 def compute_knockout_table(results: Dict[str, SimulationResults]) -> pd.DataFrame:
     """Summarize common-random-number scenarios against the baseline by fixed horizons."""
-    baseline = compute_summary_metrics(results["baseline"])
+    baseline_res = results["baseline"]
+    baseline_summary = compute_summary_metrics(baseline_res)
     rows = []
     for name, result in results.items():
         summary = compute_summary_metrics(result)
         rows.append(
             _knockout_row(
-                name, summary, baseline, result.t_horizon, results["baseline"].basis_notice
+                name,
+                result,
+                summary,
+                baseline_res,
+                baseline_summary,
+                result.t_horizon,
+                baseline_res.basis_notice,
             )
         )
     return pd.DataFrame(rows)
@@ -330,10 +552,25 @@ def compute_conditional_table(
 ) -> pd.DataFrame:
     """Break-even statistics restricted to runs in which a pathway deploys."""
     active_horizons = [h for h in horizons if h <= results.t_horizon]
-    columns = ["pathway", "n_deployed", "p_deploy"]
+    columns = ["pathway", "n_deployed", "p_deploy", "n_empty_replicates"]
     for h in active_horizons:
-        columns += [f"p_breakeven_yr{h}", f"ci_low_yr{h}", f"ci_high_yr{h}", f"count_yr{h}"]
-    columns += ["p_never", "be_year_median", "be_year_p5", "be_year_p95"]
+        columns += [
+            f"p_breakeven_yr{h}",
+            f"ci_low_yr{h}",
+            f"ci_high_yr{h}",
+            f"se_yr{h}",
+            f"count_yr{h}",
+        ]
+    columns += [
+        "p_never",
+        "ci_low_never",
+        "ci_high_never",
+        "be_year_median",
+        "be_year_p5",
+        "be_year_p95",
+        "sampling_method",
+        "ci_method",
+    ]
     if not results.deployments:
         return pd.DataFrame(columns=columns)
 
@@ -342,29 +579,105 @@ def compute_conditional_table(
         pathway: results.deployments.get(f"s_{pathway}", zeros) == 1
         for pathway in ("solar_food", "desal")
     }
+    masks["both"] = masks["solar_food"] & masks["desal"]
     masks["any"] = masks["solar_food"] | masks["desal"]
 
     rows = []
-    for pathway in ("solar_food", "desal", "any"):
-        be = results.be_years[masks[pathway]]
+    for pathway in ("solar_food", "desal", "both", "any"):
+        mask = masks[pathway]
+        be = results.be_years[mask]
         n_deployed = int(len(be))
         row: Dict[str, Any] = {
             "pathway": pathway,
             "n_deployed": n_deployed,
             "p_deploy": n_deployed / results.n_samples,
+            "n_empty_replicates": 0,
+            "sampling_method": results.sampling_method,
+            "ci_method": results.ci_method,
         }
-        for h in active_horizons:
-            count = int(np.sum(be <= h))
-            row[f"count_yr{h}"] = count
-            if n_deployed:
-                row[f"p_breakeven_yr{h}"] = count / n_deployed
-                row[f"ci_low_yr{h}"], row[f"ci_high_yr{h}"] = wilson_interval(count, n_deployed)
+
+        if results.sampling_method == "replicate_lhs":
+            if results.replicate_ids is None or results.n_replicates is None:
+                raise ValueError("replicate_lhs results require replicate_ids and n_replicates")
+            n_reps = results.n_replicates
+            rep_masks = [(results.replicate_ids == r) & mask for r in range(n_reps)]
+            non_empty = [rm for rm in rep_masks if np.any(rm)]
+            row["n_empty_replicates"] = n_reps - len(non_empty)
+
+            for h in active_horizons:
+                count = int(np.sum((~np.isnan(be)) & (be <= h)))
+                row[f"count_yr{h}"] = count
+                if len(non_empty) >= 2:
+                    p_hats = np.array(
+                        [
+                            float(
+                                np.mean(
+                                    (~np.isnan(results.be_years[rm])) & (results.be_years[rm] <= h)
+                                )
+                            )
+                            for rm in non_empty
+                        ],
+                        dtype=float,
+                    )
+                    mean, se, ci_low, ci_high = replicate_t_interval(
+                        p_hats, low_bound=0.0, high_bound=1.0
+                    )
+                    row[f"p_breakeven_yr{h}"] = mean
+                    row[f"ci_low_yr{h}"] = ci_low
+                    row[f"ci_high_yr{h}"] = ci_high
+                    row[f"se_yr{h}"] = se
+                else:
+                    row[f"p_breakeven_yr{h}"] = count / n_deployed if n_deployed else np.nan
+                    row[f"ci_low_yr{h}"] = np.nan
+                    row[f"ci_high_yr{h}"] = np.nan
+                    row[f"se_yr{h}"] = np.nan
+
+            if len(non_empty) >= 2:
+                never_hats = np.array(
+                    [float(np.mean(np.isnan(results.be_years[rm]))) for rm in non_empty],
+                    dtype=float,
+                )
+                n_mean, _, n_low, n_high = replicate_t_interval(
+                    never_hats, low_bound=0.0, high_bound=1.0
+                )
+                row["p_never"] = n_mean
+                row["ci_low_never"] = n_low
+                row["ci_high_never"] = n_high
             else:
-                row[f"p_breakeven_yr{h}"] = np.nan
-                row[f"ci_low_yr{h}"] = np.nan
-                row[f"ci_high_yr{h}"] = np.nan
+                row["p_never"] = float(np.mean(np.isnan(be))) if n_deployed else np.nan
+                row["ci_low_never"] = np.nan
+                row["ci_high_never"] = np.nan
+        else:
+            for h in active_horizons:
+                count = int(np.sum((~np.isnan(be)) & (be <= h)))
+                row[f"count_yr{h}"] = count
+                if n_deployed:
+                    p_est = count / n_deployed
+                    row[f"p_breakeven_yr{h}"] = p_est
+                    ci_l, ci_h = wilson_interval(
+                        count, n_deployed, sampling_method=results.sampling_method
+                    )
+                    row[f"ci_low_yr{h}"] = ci_l
+                    row[f"ci_high_yr{h}"] = ci_h
+                    row[f"se_yr{h}"] = float(np.sqrt(p_est * (1.0 - p_est) / n_deployed))
+                else:
+                    row[f"p_breakeven_yr{h}"] = np.nan
+                    row[f"ci_low_yr{h}"] = np.nan
+                    row[f"ci_high_yr{h}"] = np.nan
+                    row[f"se_yr{h}"] = np.nan
+
+            if n_deployed:
+                never_count = int(np.sum(np.isnan(be)))
+                row["p_never"] = never_count / n_deployed
+                row["ci_low_never"], row["ci_high_never"] = wilson_interval(
+                    never_count, n_deployed, sampling_method=results.sampling_method
+                )
+            else:
+                row["p_never"] = np.nan
+                row["ci_low_never"] = np.nan
+                row["ci_high_never"] = np.nan
+
         broke = be[~np.isnan(be)]
-        row["p_never"] = float(np.mean(np.isnan(be))) if n_deployed else np.nan
         row["be_year_median"] = float(np.median(broke)) if len(broke) else np.nan
         row["be_year_p5"] = float(np.percentile(broke, 5)) if len(broke) else np.nan
         row["be_year_p95"] = float(np.percentile(broke, 95)) if len(broke) else np.nan
@@ -382,25 +695,16 @@ def compute_threshold_map(
     seed: int = 42,
     k_switch: float = 0.0,
     region: str = "global",
-    basis: str = "withdrawal",
+    basis: str = "consumption",
     x_range: Tuple[float, float] | None = None,
     y_range: Tuple[float, float] | None = None,
     log_spacing: bool = False,
     conditional: str | None = None,
     eval_horizon: int | None = None,
+    sampling_method: str = "replicate_lhs",
+    n_replicates: int = 25,
 ) -> pd.DataFrame:
-    """Map break-even probability by fixing two columns over shared base draws.
-
-    Parameters:
-    - horizon: reporting horizon (the year by which break-even must have occurred).
-    - eval_horizon: evaluation horizon through which the cumulative balance must remain
-      non-negative to qualify as sustained break-even (eval_horizon >= horizon).
-    - conditional: force deployment:
-        'none' (or None): preserve baseline Bernoulli draws;
-        'solar_food': force solar food probability and deployment draw to 1.0;
-        'desal': force desalination probability and deployment draw to 1.0;
-        'both': force both pathways to deploy (probabilities and draws = 1.0).
-    """
+    """Map break-even probability by fixing two columns over shared CRN base draws."""
     if horizon <= 0:
         raise ValueError(f"horizon must be positive (got {horizon})")
     if eval_horizon is not None:
@@ -414,25 +718,27 @@ def compute_threshold_map(
         raise ValueError("conditional must be None, 'none', 'solar_food', 'desal', or 'both'")
     conditional = None if conditional in (None, "none") else conditional
 
-    active, missing = select_scenario_parameters(params, region, basis)
-    if missing:
-        raise ValueError(f"Missing rows for region={region}, basis={basis}: {', '.join(missing)}")
+    validate_parameters(params, region=region, basis=basis, strict=False)
+    active, _ = select_scenario_parameters(params, region, basis)
     role_by_name = {param.name: role for role, param in active.items()}
     if x_name not in role_by_name or y_name not in role_by_name:
         raise ValueError(
             "Threshold axes must be selected parameters for the requested region and basis"
         )
-    x_param, y_param = active[role_by_name[x_name]], active[role_by_name[y_name]]
-    for axis_name in (x_name, y_name):
-        if role_by_name[axis_name] in ("p_desal", "p_solar_food"):
-            warnings.warn(
-                f"Threshold axis '{axis_name}' overrides the probability column, but the "
-                "Bernoulli deployment draws remain those of the base probabilities; the "
-                "surface does not re-draw deployments.",
-                UserWarning,
-                stacklevel=2,
-            )
 
+    axis_roles = {role_by_name[x_name], role_by_name[y_name]}
+    if "p_desal" in axis_roles and conditional in ("desal", "both"):
+        raise ValueError(
+            "Contradictory settings: cannot sweep 'p_desal' as a threshold axis while "
+            f"conditional='{conditional}' forces desalination deployment to 1.0."
+        )
+    if "p_solar_food" in axis_roles and conditional in ("solar_food", "both"):
+        raise ValueError(
+            "Contradictory settings: cannot sweep 'p_solar_food' as a threshold axis while "
+            f"conditional='{conditional}' forces solar_food deployment to 1.0."
+        )
+
+    x_param, y_param = active[role_by_name[x_name]], active[role_by_name[y_name]]
     if x_range is not None:
         x_lo, x_hi = x_range
     else:
@@ -452,9 +758,18 @@ def compute_threshold_map(
         x_values = np.linspace(x_lo, x_hi, grid)
         y_values = np.linspace(y_lo, y_hi, grid)
 
-    base_samples, base_deployments = sample_parameter_matrix(
-        list(active.values()), n_per_cell, create_scenario_rng(seed, 17)
+    method, ci_method = _resolve_sampling_method(sampling_method)
+    base_samples, base_deployments, base_latents, rep_ids = _draw_scenario_inputs(
+        list(active.values()),
+        n_per_cell,
+        seed,
+        17,
+        method,
+        n_replicates,
+        return_latents=True,
     )
+    assert base_latents is not None
+
     t_eval = horizon if eval_horizon is None else eval_horizon
     rows = []
     for x_value in x_values:
@@ -462,30 +777,55 @@ def compute_threshold_map(
             samples, deployments = _copy_draws(base_samples, base_deployments)
             samples[x_name] = np.full(n_per_cell, x_value)
             samples[y_name] = np.full(n_per_cell, y_value)
+
+            if "p_desal" in axis_roles:
+                deployments["s_desal"] = (
+                    base_latents["u_desal"] < samples[active["p_desal"].name]
+                ).astype(float)
+            if "p_solar_food" in axis_roles:
+                deployments["s_solar_food"] = (
+                    base_latents["u_solar_food"] < samples[active["p_solar_food"].name]
+                ).astype(float)
+
             if conditional in ("solar_food", "both"):
                 _set_probability(samples, deployments, active, "p_solar_food", 1.0)
             if conditional in ("desal", "both"):
                 _set_probability(samples, deployments, active, "p_desal", 1.0)
+
             result = _evaluate_samples(
-                active, samples, deployments, t_eval, k_switch, region, basis
+                active,
+                samples,
+                deployments,
+                t_eval,
+                k_switch,
+                region,
+                basis,
+                sampling_method=method,
+                ci_method=ci_method,
+                n_replicates=n_replicates if method == "replicate_lhs" else None,
+                replicate_ids=rep_ids,
             )
-            count = int(np.sum(result.be_years <= horizon))
-            ci_low, ci_high = wilson_interval(count, n_per_cell)
+            ind = _indicator_for_event(result.be_years, horizon)
+            p_est, se_est, ci_low, ci_high = _interval_from_results(result, ind)
             rows.append(
                 {
                     "x": x_value,
                     "y": y_value,
-                    "P": count / n_per_cell,
+                    "P": p_est,
+                    "se": se_est,
                     "ci_low": ci_low,
                     "ci_high": ci_high,
                     "n": n_per_cell,
+                    "n_replicates": n_replicates if method == "replicate_lhs" else None,
+                    "sampling_method": method,
+                    "ci_method": ci_method,
                 }
             )
     return pd.DataFrame(rows)
 
 
 def compute_summary_metrics(res: SimulationResults) -> Dict[str, Any]:
-    """Compute break-even probabilities, MC standard errors, quantiles, and pathway shares."""
+    """Compute break-even probabilities, uncertainty intervals, quantiles, and pathway shares."""
     n, be = res.n_samples, res.be_years
     sm: Dict[str, Any] = {
         "n_samples": n,
@@ -493,14 +833,17 @@ def compute_summary_metrics(res: SimulationResults) -> Dict[str, Any]:
         "cost_basis": res.cost_basis,
         "cost_scope": res.cost_scope,
         "k_switch": res.k_switch,
+        "sampling_method": res.sampling_method,
+        "ci_method": res.ci_method,
+        "n_replicates": res.n_replicates,
         "has_placeholder": res.has_placeholder,
-        "is_mixed_basis": res.is_mixed_basis,
     }
     for h in [10, 20, 30, 50]:
         if h <= res.t_horizon:
-            count = int(np.sum(be <= h))
-            _add_probability_metrics(sm, f"breakeven_yr{h}", count, n)
-    _add_probability_metrics(sm, "never", int(np.sum(np.isnan(be))), n)
+            ind = _indicator_for_event(be, h)
+            _add_probability_metrics(sm, f"breakeven_yr{h}", res, ind)
+    _add_probability_metrics(sm, "never", res, _indicator_for_event(be, None))
+
     succ = be[~np.isnan(be)]
     sm["be_year_median"] = float(np.median(succ)) if len(succ) else None
     sm["be_year_p5"] = float(np.percentile(succ, 5)) if len(succ) else None
@@ -515,32 +858,20 @@ def compute_summary_metrics(res: SimulationResults) -> Dict[str, Any]:
     return sm
 
 
-def wilson_interval(count: int, n_samples: int) -> tuple[float, float]:
-    """Return the binomial 95% Wilson interval for a reported Monte Carlo probability."""
-    if n_samples <= 0:
-        raise ValueError("n_samples must be positive")
-    ci = binomtest(count, n_samples).proportion_ci(confidence_level=0.95, method="wilson")
-    return float(ci.low), float(ci.high)
-
-
 def _add_probability_metrics(
-    summary: Dict[str, Any], label: str, count: int, n_samples: int
+    summary: Dict[str, Any], label: str, res: SimulationResults, indicator: np.ndarray
 ) -> None:
-    """Add point estimate, Wilson interval, count, and non-misleading MCSE fields."""
-    probability = count / n_samples
-    ci_low, ci_high = wilson_interval(count, n_samples)
+    """Add point estimate, replicate-t or Wilson CI, count, and MCSE fields."""
+    count = int(np.sum(indicator))
+    probability, se, ci_low, ci_high = _interval_from_results(res, indicator)
     suffix = label.removeprefix("breakeven_")
     summary[f"p_{label}"] = probability
     summary[f"ci_low_{suffix}"] = ci_low
     summary[f"ci_high_{suffix}"] = ci_high
     summary[f"count_{suffix}"] = count
-    if count == 0 or count == n_samples:
-        summary[f"count_display_{suffix}"] = f"{count} of {n_samples} runs"
-    summary[f"mcse_{suffix}"] = (
-        float(np.sqrt(probability * (1.0 - probability) / n_samples))
-        if 0 < count < n_samples
-        else None
-    )
+    if count == 0 or count == res.n_samples:
+        summary[f"count_display_{suffix}"] = f"{count} of {res.n_samples} runs"
+    summary[f"mcse_{suffix}"] = se
 
 
 def compute_prcc(sampled_params: Dict[str, np.ndarray], y_target: np.ndarray) -> pd.DataFrame:
@@ -622,7 +953,6 @@ def compute_sourcing_priority(results: SimulationResults) -> pd.DataFrame:
     prcc = compute_prcc(results.sampled_params, results.final_net_balances)
     parameter_by_name = {p.name: p for p in results.active_parameters.values()}
 
-    # never is coded T+1 so earlier break-even ranks as better
     be_years_coded = np.where(np.isnan(results.be_years), results.t_horizon + 1, results.be_years)
 
     all_inputs = dict(results.sampled_params)
@@ -728,21 +1058,13 @@ def compute_tornado(
     k_switch: float = 0.0,
     cost_basis: str | None = None,
     region: str | None = None,
-    basis: str = "withdrawal",
+    basis: str = "consumption",
 ) -> pd.DataFrame:
-    """Evaluate one-at-a-time low/high sensitivity on final net water balance N(T).
-
-    Baselines use the distribution midpoint: (low+high)/2 for uniform, sqrt(low*high)
-    (the median) for lognormal, and mode for triangular/fixed. Deployment probabilities
-    are evaluated deterministically at baseline rather than drawing Bernoulli trials.
-    """
+    """Evaluate one-at-a-time low/high sensitivity on final net water balance N(T)."""
     scenario_region, scenario_basis = resolve_region_basis(region or "global", basis, cost_basis)
-    active, missing = select_scenario_parameters(params, scenario_region, scenario_basis)
-    if missing:
-        raise ValueError(
-            f"Missing rows for region={scenario_region}, basis={scenario_basis}: "
-            f"{', '.join(missing)}"
-        )
+    validate_parameters(params, region=scenario_region, basis=scenario_basis, strict=False)
+    active, _ = select_scenario_parameters(params, scenario_region, scenario_basis)
+
     b_vals = {}
     for k, p in active.items():
         if p.distribution == "uniform":
@@ -776,7 +1098,7 @@ def compute_tornado(
         bf = calc_benefit_solar_food(
             p["p_solar_food"],
             p["alpha_solar_food"],
-            p["phi_solar_food"],
+            p["illustrative_blue_water_displacement_share"],
             p["A_solar_food"],
             p["r_solar_food"],
             p["L_solar_food"],
